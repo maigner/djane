@@ -886,12 +886,14 @@ and down on the trackpad.
 - [x] Is the 40 ms between hand and sound acceptable? (It can be shortened at
       the risk of roughness when the window draws slowly.)
 - [x] Letting go resumes cleanly, on a playing deck and on a stopped one.
-- [x] The same with KEY on and the pitch control away from zero.
-- [x] After SYNC (with or without Hold), scratch a deck and let go: it is back
+- [ ] The same with KEY on and the pitch control away from zero.
+- [ ] After SYNC (with or without Hold), scratch a deck and let go: it is back
       in step at once, without a click.
-- [x] A deck that is not in step with the other carries on from where it was
+- [ ] A deck that is not in step with the other carries on from where it was
       let go.
-Still open (the nudge was reworked after the first try and not tried again):
+Still open: the three unticked items above, which were not mentioned when
+scratching was confirmed, and the nudge, which was reworked after the first try
+and not tried again:
 
 - [ ] Two-finger scrolling over the zoomed waveform nudges: direction and
       strength feel right, the deck follows the fingers and stops when they
