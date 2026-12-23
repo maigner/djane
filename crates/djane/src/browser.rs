@@ -131,6 +131,9 @@ struct ScanJob {
 pub struct Browser {
     paths: Paths,
     settings: Settings,
+    /// A music folder given for this run, used instead of the one in the
+    /// settings and never written to them.
+    folder_for_this_run: Option<PathBuf>,
     /// A problem with settings or the library to show to the user.
     notice: Option<String>,
     library: Library,
@@ -164,13 +167,13 @@ impl Browser {
     /// `music_folder` overrides the folder from the settings for this run.
     pub fn new(paths: Paths, music_folder: Option<PathBuf>, ctx: &egui::Context) -> Browser {
         let mut notice = None;
-        let mut settings = Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
-            notice = Some(format!("{e:#}"));
-            Settings::default()
-        });
-        if music_folder.is_some() {
-            settings.music_folder = music_folder;
-        }
+        let settings = match Settings::load(&paths.settings_file()) {
+            Ok(settings) => settings.within_limits(),
+            Err(e) => {
+                notice = Some(format!("{e:#}"));
+                Settings::default()
+            }
+        };
 
         let playlists = DeckId::ALL.map(|deck| {
             let file = paths.playlist(deck.letter());
@@ -185,6 +188,7 @@ impl Browser {
         let mut browser = Browser {
             paths,
             settings,
+            folder_for_this_run: music_folder,
             notice,
             library: Library::default(),
             scan: None,
@@ -200,7 +204,7 @@ impl Browser {
         };
 
         // Show what the last run found straight away, then look again.
-        if let Some(root) = browser.settings.music_folder.clone() {
+        if let Some(root) = browser.music_folder() {
             let index = Index::load(&browser.paths.library_index());
             if index.root == root {
                 browser.set_library(Library::new(root.clone(), index.tracks));
@@ -305,17 +309,48 @@ impl Browser {
         let Some(folder) = rfd::FileDialog::new().set_title("Music folder").pick_folder() else {
             return;
         };
-        self.settings.music_folder = Some(folder.clone());
-        match self.settings.save(&self.paths.settings_file()) {
-            Ok(()) => self.notice = None,
-            Err(e) => self.notice = Some(format!("{e:#}")),
-        }
+        self.set_music_folder(folder, ctx);
+    }
+
+    /// Make `folder` the music folder, from now on.
+    pub fn set_music_folder(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        self.folder_for_this_run = None;
+        self.update_settings(|settings| settings.music_folder = Some(folder.clone()));
         self.set_library(Library::default());
         self.start_scan(folder, ctx);
     }
 
+    /// The folder the library is built from.
+    pub fn music_folder(&self) -> Option<PathBuf> {
+        self.folder_for_this_run.clone().or_else(|| self.settings.music_folder.clone())
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// Change the settings; they are written to their file if that
+    /// changed anything, which is what is returned.
+    pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings)) -> bool {
+        let before = self.settings.clone();
+        change(&mut self.settings);
+        let changed = self.settings != before;
+        if changed {
+            match self.settings.save(&self.paths.settings_file()) {
+                Ok(()) => self.notice = None,
+                Err(e) => self.notice = Some(format!("{e:#}")),
+            }
+        }
+        changed
+    }
+
+    /// Ask for a music folder and make it the one.
+    pub fn choose_music_folder(&mut self, ctx: &egui::Context) {
+        self.choose_folder(ctx);
     }
 
     /// A track's name for display: from the library when it is known there.
@@ -428,12 +463,12 @@ impl Browser {
                     if ui.button("Folder…").on_hover_text("Choose the music folder").clicked() {
                         self.choose_folder(ui.ctx());
                     }
-                    let can_rescan = self.settings.music_folder.is_some() && self.scan.is_none();
+                    let can_rescan = self.music_folder().is_some() && self.scan.is_none();
                     if ui
                         .add_enabled(can_rescan, egui::Button::new("Rescan"))
                         .on_hover_text("Look for new and changed files")
                         .clicked()
-                        && let Some(root) = self.settings.music_folder.clone()
+                        && let Some(root) = self.music_folder()
                     {
                         self.start_scan(root, ui.ctx());
                     }
@@ -509,7 +544,7 @@ impl Browser {
         if let Some(message) = &self.notice {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        if self.settings.music_folder.is_none() {
+        if self.music_folder().is_none() {
             ui.label("No music folder yet. Press Folder… to choose the folder your music is in.");
         } else if let Some(job) = &self.scan {
             let total = job.progress.total.load(Ordering::Relaxed);

@@ -72,6 +72,11 @@ impl ClockUi {
         }
     }
 
+    /// The app is closing: stop the sampler if it was started.
+    pub fn shut_down(&mut self) {
+        self.out.shut_down();
+    }
+
     /// Start the sampler on the master's next ONE.
     pub fn start(&self) {
         self.out.start_on_one();

@@ -119,9 +119,22 @@ fn settings_round_trip() {
         music_folder: Some("/Volumes/Music/Ünïcode".into()),
         key_lock: false,
         key_lock_quality: "light".into(),
+        output_device: Some("M4".into()),
+        routing: "decks".into(),
+        buffer_frames: 128,
+        headroom_db: -4.5,
+        cue_mix: 0.25,
+        crossfader_curve: "cut".into(),
     };
     settings.save(&file).unwrap();
     assert_eq!(Settings::load(&file).unwrap(), settings);
+    assert_eq!(settings.clone().within_limits(), settings, "nothing out of range in there");
+
+    // Values a hand-edited file may hold are brought into range.
+    let wild = Settings { buffer_frames: 300, headroom_db: 6.0, cue_mix: f32::NAN, ..Settings::default() };
+    let tamed = wild.within_limits();
+    assert_eq!((tamed.buffer_frames, tamed.headroom_db, tamed.cue_mix), (256, 0.0, 0.0));
+    assert_eq!(Settings::default().output_device, None, "the system's default output unless told");
 
     // A settings file from a later version, with a key this one does not
     // know, still loads.

@@ -287,12 +287,20 @@ impl ClockOut {
     }
 }
 
-impl Drop for ClockOut {
-    fn drop(&mut self) {
+impl ClockOut {
+    /// Stop the clock for good: its thread sends Stop if the sampler was
+    /// started, and ends. Dropping the clock does the same.
+    pub fn shut_down(&mut self) {
         self.control(|c| c.quit = true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for ClockOut {
+    fn drop(&mut self) {
+        self.shut_down();
     }
 }
 

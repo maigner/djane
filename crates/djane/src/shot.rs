@@ -1,7 +1,8 @@
 //! Pictures of the window, to check its layout without a person looking:
 //! with `DJANE_SHOT_TO=<file.png>` the app saves one frame and closes, the
 //! way it does when its window is closed.
-//! `DJANE_SHOT_AFTER=<frames>` says which frame (default 12).
+//! `DJANE_SHOT_AFTER=<frames>` says which frame (default 12), or
+//! `DJANE_SHOT_AT_S=<seconds>` how long after the start.
 
 use std::sync::Arc;
 
@@ -36,7 +37,13 @@ pub fn step(ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         return;
     }
-    if ctx.cumulative_frame_nr() == after {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let at_s: Option<f64> = std::env::var("DJANE_SHOT_AT_S").ok().and_then(|s| s.parse().ok());
+    let now = match at_s {
+        Some(at_s) => ctx.input(|i| i.time) >= at_s,
+        None => ctx.cumulative_frame_nr() >= after,
+    };
+    if now && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
     }
     ctx.request_repaint();

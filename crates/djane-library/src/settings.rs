@@ -72,11 +72,39 @@ pub struct Settings {
     /// "high" for the better-sounding key-lock, "light" for the one that
     /// takes about half the processing power.
     pub key_lock_quality: String,
+    /// Name of the audio output device to use. Not set: the system's
+    /// default output.
+    pub output_device: Option<String>,
+    /// What goes to which outputs: "master+cue" (master on 1/2, headphone
+    /// cue on 3/4), "decks" (deck A on 1/2, deck B on 3/4) or "stereo"
+    /// (master on 1/2 only).
+    pub routing: String,
+    /// Buffer size asked of the audio device, in frames.
+    pub buffer_frames: u32,
+    /// How far the master is turned down, in dB (0 or below).
+    pub headroom_db: f32,
+    /// What the headphones carry: 0 is the cued decks, 1 the master.
+    pub cue_mix: f32,
+    /// The crossfader's curve: "blend" or "cut".
+    pub crossfader_curve: String,
 }
+
+/// The buffer sizes offered, in frames.
+pub const BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { music_folder: None, key_lock: true, key_lock_quality: "high".into() }
+        Settings {
+            music_folder: None,
+            key_lock: true,
+            key_lock_quality: "high".into(),
+            output_device: None,
+            routing: "master+cue".into(),
+            buffer_frames: 256,
+            headroom_db: 0.0,
+            cue_mix: 0.0,
+            crossfader_curve: "blend".into(),
+        }
     }
 }
 
@@ -96,5 +124,19 @@ impl Settings {
     pub fn save(&self, file: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("cannot encode the settings")?;
         write_atomically(file, &text)
+    }
+
+    /// The same settings with every value brought into its allowed range:
+    /// a settings file is edited by hand, too.
+    pub fn within_limits(mut self) -> Settings {
+        if !BUFFER_SIZES.contains(&self.buffer_frames) {
+            self.buffer_frames = Settings::default().buffer_frames;
+        }
+        let number = |value: f32, low: f32, high: f32, default: f32| {
+            if value.is_finite() { value.clamp(low, high) } else { default }
+        };
+        self.headroom_db = number(self.headroom_db, -12.0, 0.0, 0.0);
+        self.cue_mix = number(self.cue_mix, 0.0, 1.0, 0.0);
+        self
     }
 }

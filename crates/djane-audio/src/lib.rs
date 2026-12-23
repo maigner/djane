@@ -1,15 +1,15 @@
 //! Audio devices: finding an output, choosing its format, and running the
 //! engine on it.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, Device, FromSample, Host, I24, SampleFormat, SizedSample, StreamConfig,
-    SupportedStreamConfig,
+    BufferSize, Device, ErrorKind, FromSample, Host, I24, SampleFormat, SizedSample,
+    StreamConfig, SupportedStreamConfig,
 };
 use djane_engine::Engine;
 
@@ -128,6 +128,9 @@ pub struct StreamStats {
     /// Time from a buffer being computed to its start being heard, as the
     /// audio system reports it, in microseconds.
     output_delay_us: AtomicU32,
+    /// The device has gone, or the system has moved the stream to another
+    /// device: this stream is of no more use.
+    device_gone: AtomicBool,
 }
 
 impl StreamStats {
@@ -147,6 +150,14 @@ impl StreamStats {
 
     pub fn skipped(&self) -> u32 {
         self.skipped.load(Ordering::Relaxed)
+    }
+
+    /// Whether the audio system has said that the device has gone (it was
+    /// unplugged), or that the stream now runs on another device than it
+    /// was opened for. Either way the stream should be dropped and a new
+    /// one opened.
+    pub fn device_gone(&self) -> bool {
+        self.device_gone.load(Ordering::Relaxed)
     }
 
     /// How long after the engine has computed a stretch of audio its end
@@ -284,7 +295,11 @@ where
             stats.callbacks.fetch_add(1, Ordering::Relaxed);
         },
         move |err| {
-            for_errors.errors.fetch_add(1, Ordering::Relaxed);
+            if matches!(err.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::DeviceChanged) {
+                for_errors.device_gone.store(true, Ordering::Relaxed);
+            } else {
+                for_errors.errors.fetch_add(1, Ordering::Relaxed);
+            }
             eprintln!("audio stream: {err}");
         },
         None,

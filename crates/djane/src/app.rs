@@ -23,6 +23,7 @@ use crate::clock::ClockUi;
 use crate::browser::{AuditionView, Browser, DragItem, Reference, Request, TrackFacts, View};
 use crate::loader::{self, LoadResult, Loaded, Purpose};
 use crate::midi::{Midi, bipolar};
+use crate::settings_window::{Change, Facts, SettingsWindow};
 use crate::trackpad::{self, DeckView, ScrollGesture, ScrollWatch};
 use crate::waveform::{self, Peaks};
 
@@ -198,6 +199,14 @@ pub struct App {
     curve: Curve,
     cue_mix: f32,
     headroom_db: f32,
+    /// The output device the user chose by name, to be remembered. `None`:
+    /// the system's default.
+    chosen_device: Option<String>,
+    /// The key-lock quality this run was started with.
+    running_quality: String,
+    settings_window: SettingsWindow,
+    /// When the settings were last looked over for something to save.
+    remembered_at: Instant,
     loads_tx: Sender<LoadResult>,
     loads_rx: Receiver<LoadResult>,
     clipped_at: Option<Instant>,
@@ -222,8 +231,20 @@ impl App {
             "light" => KeyLockQuality::Light,
             _ => KeyLockQuality::High,
         };
-        let mut audio = Audio::new(quality);
-        audio.start(options.device.as_deref());
+        let settings = browser.settings().clone();
+        let mut audio = Audio::new(quality, settings.buffer_frames);
+        // A device named on the command line is for this run only.
+        let device = options.device.clone().or_else(|| settings.output_device.clone());
+        audio.start(device.as_deref());
+        audio.set_routing(routing_from_name(&settings.routing));
+        let curve = if settings.crossfader_curve.trim().eq_ignore_ascii_case("cut") {
+            Curve::Cut
+        } else {
+            Curve::Blend
+        };
+        audio.send(Command::SetCurve(curve));
+        audio.send(Command::SetCueMix(settings.cue_mix));
+        audio.send(Command::SetHeadroom(10f32.powf(settings.headroom_db / 20.0)));
 
         let wake = ctx.clone();
         let midi = Midi::new(
@@ -250,9 +271,17 @@ impl App {
             midi,
             clock,
             crossfader: 0.5,
-            curve: Curve::Blend,
-            cue_mix: 0.0,
-            headroom_db: 0.0,
+            curve,
+            cue_mix: settings.cue_mix,
+            headroom_db: settings.headroom_db,
+            chosen_device: settings.output_device.clone(),
+            running_quality: settings.key_lock_quality.clone(),
+            // Open from the start only for pictures of it.
+            settings_window: SettingsWindow {
+                open: cfg!(feature = "screenshot")
+                    && std::env::var("DJANE_SHOT").is_ok_and(|show| show.contains("settings-window")),
+            },
+            remembered_at: Instant::now(),
             loads_tx,
             loads_rx,
             clipped_at: None,
@@ -775,20 +804,35 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Output");
             let current = self.audio.device.clone().unwrap_or_else(|| "(none)".into());
-            let mut chosen: Option<String> = None;
-            egui::ComboBox::from_id_salt("output-device").selected_text(&current).width(220.0).show_ui(
+            let follows = self.audio.follows_default();
+            let shown = if follows { format!("System default: {current}") } else { current.clone() };
+            // `Some(None)`: the system's default was chosen.
+            let mut chosen: Option<Option<String>> = None;
+            egui::ComboBox::from_id_salt("output-device").selected_text(shown).width(220.0).show_ui(
                 ui,
                 |ui| {
+                    if ui
+                        .selectable_label(follows, "System default")
+                        .on_hover_text(
+                            "Whatever the system's sound output is, also when that changes. \
+                             For playing out, choose the interface by name instead: then the \
+                             app waits for it if it is unplugged.",
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(None);
+                    }
                     for output in &self.audio.outputs {
                         let label = format!("{} ({} outputs)", output.name, output.channels);
-                        if ui.selectable_label(output.name == current, label).clicked() {
-                            chosen = Some(output.name.clone());
+                        if ui.selectable_label(!follows && output.name == current, label).clicked() {
+                            chosen = Some(Some(output.name.clone()));
                         }
                     }
                 },
             );
-            if let Some(name) = chosen {
-                self.audio.start(Some(&name));
+            if let Some(device) = chosen {
+                self.audio.start(device.as_deref());
+                self.chosen_device = device;
             }
             if ui.button("Rescan").on_hover_text("Look for audio devices again").clicked() {
                 self.audio.refresh_outputs();
@@ -815,15 +859,84 @@ impl App {
             }
 
             ui.separator();
+            if ui.selectable_label(self.settings_window.open, "Settings…").clicked() {
+                self.settings_window.open = !self.settings_window.open;
+            }
+            ui.separator();
             self.status(ui);
         });
+    }
+
+    /// Keep what is worth keeping for the next start: the output device,
+    /// the routing and where the mixer's set-once controls are.
+    fn remember(&mut self, ctx: &egui::Context) {
+        // Not while a slider is being dragged, and not many times a second.
+        if ctx.input(|i| i.pointer.any_down()) || self.remembered_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.remember_now();
+    }
+
+    fn remember_now(&mut self) {
+        self.remembered_at = Instant::now();
+        let device = self.chosen_device.clone();
+        let routing = routing_name(self.audio.routing);
+        let curve = if self.curve == Curve::Cut { "cut" } else { "blend" };
+        let (headroom_db, cue_mix) = (self.headroom_db, self.cue_mix);
+        self.browser.update_settings(|settings| {
+            settings.output_device = device;
+            settings.routing = routing.into();
+            settings.crossfader_curve = curve.into();
+            settings.headroom_db = headroom_db;
+            settings.cue_mix = cue_mix;
+        });
+    }
+
+    /// The settings window, and what was asked for in it.
+    fn settings(&mut self, ctx: &egui::Context) {
+        let folder = self.browser.music_folder();
+        let facts = Facts {
+            settings: self.browser.settings(),
+            music_folder: folder.as_deref(),
+            paths: self.browser.paths(),
+            buffer_frames: self.audio.buffer_frames(),
+            sample_rate: self.audio.stream().map(|s| s.sample_rate),
+            running_quality: &self.running_quality,
+            keys: &[],
+            keys_error: None,
+        };
+        for change in self.settings_window.show(ctx, &facts) {
+            match change {
+                Change::ChooseMusicFolder => self.browser.choose_music_folder(ctx),
+                Change::KeyLock(on) => {
+                    self.browser.update_settings(|s| s.key_lock = on);
+                }
+                Change::KeyLockQuality(quality) => {
+                    self.browser.update_settings(|s| s.key_lock_quality = quality.into());
+                }
+                Change::BufferFrames(frames) => {
+                    self.audio.set_buffer_frames(frames);
+                    self.browser.update_settings(|s| s.buffer_frames = frames);
+                }
+                Change::ShowFolder(folder) => show_folder(&folder),
+            }
+        }
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
         let warning = ui.visuals().warn_fg_color;
         let error = ui.visuals().error_fg_color;
         if let Some(message) = &self.audio.error {
-            ui.colored_label(error, format!("No sound: {message}"));
+            let waiting = self.audio.is_waiting() && !self.audio.follows_default();
+            match (&self.audio.device, waiting) {
+                (Some(device), true) => ui
+                    .colored_label(error, format!("No sound: waiting for \"{device}\""))
+                    .on_hover_text(format!(
+                        "{message}. The decks carry on from where they are as soon as it is \
+                         back. To play on another device, choose it under Output."
+                    )),
+                _ => ui.colored_label(error, format!("No sound: {message}")),
+            };
             return;
         }
         let Some(stream) = self.audio.stream() else {
@@ -1265,6 +1378,7 @@ impl eframe::App for App {
                 self.analyser.want(path);
             }
         }
+        self.remember(ctx);
         self.auto_load(ctx);
         self.maintain_preloads(ctx);
         self.retire_finished_audition();
@@ -1319,6 +1433,7 @@ impl eframe::App for App {
 
         self.midi.window(ui.ctx());
         self.clock.window(ui.ctx());
+        self.settings(ui.ctx());
 
         // Keep playheads and meters moving.
         let shared = self.audio.shared();
@@ -1328,6 +1443,46 @@ impl eframe::App for App {
         let interval = if moving { 16 } else { 100 };
         ui.ctx().request_repaint_after(Duration::from_millis(interval));
     }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Whatever was changed in the last second is kept too, and a
+        // sampler that was started is stopped.
+        self.remember_now();
+        self.clock.shut_down();
+        // Then leave at once. On macOS the window system now and then
+        // raises an error while the window is being taken down after this
+        // point, which ends the app as a crash (seen three times, with both
+        // renderers). Nothing of ours is left to do, so do not go there.
+        if !std::thread::panicking() {
+            std::process::exit(0);
+        }
+    }
+}
+
+/// The name a routing goes by in the settings file.
+fn routing_name(routing: Routing) -> &'static str {
+    match routing {
+        Routing::MasterCue => "master+cue",
+        Routing::TwoChannels => "decks",
+        Routing::Stereo => "stereo",
+    }
+}
+
+fn routing_from_name(name: &str) -> Routing {
+    match name.trim().to_lowercase().as_str() {
+        "decks" => Routing::TwoChannels,
+        "stereo" => Routing::Stereo,
+        _ => Routing::MasterCue,
+    }
+}
+
+/// Show a folder in the system's file manager.
+fn show_folder(folder: &Path) {
+    let _ = std::fs::create_dir_all(folder);
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(folder).spawn();
 }
 
 /// Tempo and key of a deck's track for its title line, as they sound at the

@@ -7,6 +7,7 @@ mod browser;
 mod clock;
 mod loader;
 mod midi;
+mod settings_window;
 #[cfg(feature = "screenshot")]
 mod shot;
 mod trackpad;
