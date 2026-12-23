@@ -81,8 +81,12 @@ pub fn apply(ctx: &egui::Context) {
         // The UI library's marks for its own developers (red boxes around
         // widgets it has a remark about) are not for the person playing:
         // they flashed over the library list while tracks were looked up.
-        style.debug.warn_if_rect_changes_id = false;
-        style.debug.show_unaligned = false;
+        // (They exist in development builds only.)
+        #[cfg(debug_assertions)]
+        {
+            style.debug.warn_if_rect_changes_id = false;
+            style.debug.show_unaligned = false;
+        }
 
         style.text_styles = [
             (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
