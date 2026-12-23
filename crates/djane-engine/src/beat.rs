@@ -121,9 +121,9 @@ mod tests {
             beat: (n * 10 + k) as f64 + 0.25,
             beats_per_second: n as f64 / 7.0,
             beats_per_bar: (n % 7) as u32,
-            steady: n % 2 == 0,
+            steady: n.is_multiple_of(2),
         };
-        BeatReport { at_ns: n, timed: n % 3 == 0, crossfader: n as f32 / 8.0, decks: [deck(1), deck(2)] }
+        BeatReport { at_ns: n, timed: n.is_multiple_of(3), crossfader: n as f32 / 8.0, decks: [deck(1), deck(2)] }
     }
 
     #[test]
