@@ -11,6 +11,7 @@
 //! that the engine is done with are handed back to be freed off the audio
 //! thread.
 
+mod beat;
 pub mod controls;
 mod deck;
 mod engine;
@@ -23,6 +24,7 @@ mod smooth;
 
 use std::sync::Arc;
 
+pub use beat::{BeatFeed, BeatReport, DeckBeat, now_ns};
 pub use engine::{CommandSender, Controller, DeckState, Engine, Shared};
 pub use eq::{EQ_MAX_GAIN, HIGH_CROSSOVER_HZ, LOW_CROSSOVER_HZ};
 pub use grid::{BeatGrid, GridSegment};

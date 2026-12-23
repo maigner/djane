@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::beat::{BeatFeed, BeatReport, DeckBeat};
 use crate::deck::{Deck, Retired};
 use crate::keylock::MAX_BLOCK;
 use crate::smooth::Smoothed;
@@ -94,9 +95,16 @@ pub struct Shared {
     master_peak: [AtomicU32; 2],
     cue_peak: AtomicU32,
     clipped: AtomicBool,
+    beats: BeatFeed,
 }
 
 impl Shared {
+    /// Where the decks are on their beat grids, and when that is heard:
+    /// for a clock that keeps in step with them.
+    pub fn beats(&self) -> &BeatFeed {
+        &self.beats
+    }
+
     pub fn deck(&self, deck: DeckId) -> &DeckState {
         &self.decks[deck.index()]
     }
@@ -187,6 +195,9 @@ pub struct Engine {
 
     /// Frames rendered since the engine was made: its clock.
     clock: u64,
+    /// When the next frame to be rendered will be heard, on the clock of
+    /// [`now_ns`](crate::now_ns), if the engine runs on a device.
+    heard_ns: Option<f64>,
     /// Decks that are kept matched to the other deck.
     hold: [bool; 2],
     /// Decks that are fading out to be jumped into step with the other.
@@ -230,6 +241,7 @@ impl Engine {
             headroom: smoothed(1.0),
             routing: Routing::MasterCue,
             clock: 0,
+            heard_ns: None,
             hold: [false; 2],
             align_wanted: [false; 2],
             hold_offset: [0.0; 2],
@@ -282,6 +294,14 @@ impl Engine {
         self.headroom.set_sample_rate(sample_rate);
     }
 
+    /// Tell the engine when the first frame of the next [`Engine::process`]
+    /// will be heard, on the clock of [`now_ns`](crate::now_ns). Whoever
+    /// runs the engine on a device calls this before every buffer; it is
+    /// what puts a time on the beat reports. `None`: not known.
+    pub fn set_heard_time(&mut self, at_ns: Option<u64>) {
+        self.heard_ns = at_ns.map(|ns| ns as f64);
+    }
+
     /// Fill `out` (interleaved, `channels` per frame) with the next stretch
     /// of audio. This is the audio callback.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
@@ -318,6 +338,11 @@ impl Engine {
             clipped |= self.render_block(block, channels);
         }
 
+        // The positions now are those after this buffer, heard when its
+        // last frame has been.
+        if let Some(heard_ns) = &mut self.heard_ns {
+            *heard_ns += frames as f64 * 1e9 / self.sample_rate as f64;
+        }
         self.publish(clipped);
     }
 
@@ -407,6 +432,7 @@ impl Engine {
         let mut retired = Retired::default();
         self.audition.settle(&mut retired);
         self.retire(retired);
+        self.heard_ns = None;
         self.publish(false);
     }
 
@@ -693,6 +719,30 @@ impl Engine {
         if clipped {
             self.shared.clipped.store(true, Ordering::Relaxed);
         }
+        self.shared.beats.write(&self.beat_report());
+    }
+
+    /// Where the decks are on their beat grids right now.
+    fn beat_report(&self) -> BeatReport {
+        let mut report = BeatReport {
+            at_ns: self.heard_ns.unwrap_or(0.0) as u64,
+            timed: self.heard_ns.is_some(),
+            crossfader: self.crossfader,
+            decks: [DeckBeat::default(); 2],
+        };
+        for (deck, beat) in self.decks.iter().zip(&mut report.decks) {
+            let Some(grid) = deck.grid() else {
+                continue;
+            };
+            let position_s = deck.position_s();
+            *beat = DeckBeat {
+                beat: grid.beat_position(position_s) - grid.one_beat as f64,
+                beats_per_second: deck.motor_speed() / grid.period_at(position_s),
+                beats_per_bar: grid.beats_per_bar,
+                steady: deck.is_playing() && !deck.is_hand_driven(),
+            };
+        }
+        report
     }
 }
 

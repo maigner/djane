@@ -259,6 +259,10 @@ where
 
             match engine.try_lock() {
                 Ok(mut engine) => {
+                    // When this buffer's first frame will be heard, for
+                    // whatever keeps time with the decks (the MIDI clock).
+                    let heard = djane_engine::now_ns() + delay.as_nanos() as u64;
+                    engine.set_heard_time(Some(heard));
                     for chunk in out.chunks_mut(scratch.len()) {
                         let buf = &mut scratch[..chunk.len()];
                         engine.process(buf, channels);

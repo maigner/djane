@@ -322,3 +322,57 @@ fn a_grid_belongs_to_its_track() {
     rig.render(0.1);
     assert!((rig.speed(B) - 100.0 / 126.0).abs() < 1e-12);
 }
+
+/// The beat report a clock goes by: where a deck is on its grid, how fast
+/// its beats come, and when that is heard.
+#[test]
+fn the_engine_reports_its_decks_beats() {
+    use djane_engine::BeatReport;
+
+    const RATE: u32 = 8000;
+    let (mut engine, mut ctl) = Engine::new(RATE);
+    let track = Arc::new(Track { sample_rate: RATE, samples: vec![0.0; RATE as usize * 2 * 120] });
+    // Beats every half second from 1.0 s on; the third beat is a ONE.
+    let grid = BeatGrid::new(vec![GridSegment { start_s: 1.0, period_s: 0.5, beats: 200 }], 4, 2).unwrap();
+    let mut out = vec![0.0f32; RATE as usize * 2];
+
+    // Nothing loaded, no device: an empty report without a time.
+    engine.process(&mut out, 2);
+    assert_eq!(ctl.shared().beats().read(), BeatReport { crossfader: 0.5, ..Default::default() });
+
+    ctl.send(Command::Load { deck: DeckId::B, track });
+    ctl.send(Command::SetGrid { deck: DeckId::B, grid: Some(Arc::new(grid)) });
+    ctl.send(Command::SetSpeed { deck: DeckId::B, speed: 1.25 });
+    ctl.send(Command::SetCrossfader(0.75));
+    engine.process(&mut out[..64], 2);
+    let report = ctl.shared().beats().read();
+    assert!(!report.decks[1].steady, "a stopped deck is not steady");
+    assert_eq!(report.decks[1].beats_per_bar, 4);
+    assert_eq!(report.decks[0].beats_per_bar, 0, "deck A has no grid");
+
+    // Playing, on a device that says when each buffer is heard.
+    ctl.send(Command::SetPlaying { deck: DeckId::B, playing: true });
+    engine.set_heard_time(Some(5_000_000_000));
+    engine.process(&mut out, 2); // one second
+    let report = ctl.shared().beats().read();
+    let position_s = ctl.shared().deck(DeckId::B).position_s();
+    assert!((position_s - 1.25).abs() < 0.01, "{position_s}");
+    assert!(report.timed);
+    assert_eq!(report.at_ns, 6_000_000_000, "the end of the buffer is heard a second later");
+    assert_eq!(report.crossfader, 0.75);
+    let deck = report.decks[1];
+    assert!(deck.steady);
+    // 1.25 s is half a beat after the first beat, and the ONE is beat 2.
+    assert!((deck.beat - ((position_s - 1.0) / 0.5 - 2.0)).abs() < 1e-9, "{}", deck.beat);
+    assert!((deck.beat + 1.5).abs() < 0.03, "{}", deck.beat);
+    assert!((deck.beats_per_second - 2.5).abs() < 1e-9, "2 beats a second, at 1.25×");
+
+    // Without a new time from the device, the next buffer follows on.
+    engine.process(&mut out[..RATE as usize], 2); // half a second
+    assert_eq!(ctl.shared().beats().read().at_ns, 6_500_000_000);
+
+    // A hand on the record: not steady.
+    ctl.send(Command::ScratchStart { deck: DeckId::B, at_s: 0.0, delay_s: 0.03 });
+    engine.process(&mut out[..64], 2);
+    assert!(!ctl.shared().beats().read().decks[1].steady);
+}
