@@ -23,7 +23,7 @@ mod smooth;
 
 use std::sync::Arc;
 
-pub use engine::{Controller, DeckState, Engine, Shared};
+pub use engine::{CommandSender, Controller, DeckState, Engine, Shared};
 pub use eq::{EQ_MAX_GAIN, HIGH_CROSSOVER_HZ, LOW_CROSSOVER_HZ};
 pub use grid::{BeatGrid, GridSegment};
 pub use interp::hermite;
@@ -46,7 +46,7 @@ impl Track {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeckId {
     A = 0,
     B = 1,

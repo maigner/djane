@@ -124,9 +124,24 @@ impl Shared {
     }
 }
 
+/// A second way in for commands, next to the [`Controller`]'s: for a source
+/// that should not wait for the UI, such as a MIDI controller's thread.
+/// Each sender must stay with one thread at a time.
+pub struct CommandSender {
+    commands: Producer<Command>,
+}
+
+impl CommandSender {
+    /// Queue a command for the engine. Returns `false` if the queue is full.
+    pub fn send(&mut self, command: Command) -> bool {
+        self.commands.push(command).is_ok()
+    }
+}
+
 /// The UI's handle on the engine.
 pub struct Controller {
     commands: Producer<Command>,
+    second: Option<Producer<Command>>,
     retired: Consumer<Arc<Track>>,
     retired_grids: Consumer<Arc<BeatGrid>>,
     shared: Arc<Shared>,
@@ -141,6 +156,12 @@ impl Controller {
 
     pub fn shared(&self) -> &Arc<Shared> {
         &self.shared
+    }
+
+    /// The second way in for commands; there is one, so this gives it out
+    /// once.
+    pub fn take_second_sender(&mut self) -> Option<CommandSender> {
+        self.second.take().map(|commands| CommandSender { commands })
     }
 
     /// Free the tracks and beat grids the engine has finished with. Call
@@ -176,6 +197,7 @@ pub struct Engine {
 
 
     commands: Consumer<Command>,
+    second_commands: Consumer<Command>,
     retired: Producer<Arc<Track>>,
     retired_grids: Producer<Arc<BeatGrid>>,
     shared: Arc<Shared>,
@@ -188,6 +210,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(sample_rate: u32) -> (Engine, Controller) {
         let (command_tx, command_rx) = RingBuffer::new(COMMAND_QUEUE);
+        let (second_tx, second_rx) = RingBuffer::new(COMMAND_QUEUE);
         let (retired_tx, retired_rx) = RingBuffer::new(RETIRED_QUEUE);
         let (grids_tx, grids_rx) = RingBuffer::new(RETIRED_QUEUE);
         let shared = Arc::new(Shared::default());
@@ -211,6 +234,7 @@ impl Engine {
             align_wanted: [false; 2],
             hold_offset: [0.0; 2],
             commands: command_rx,
+            second_commands: second_rx,
             retired: retired_tx,
             retired_grids: grids_tx,
             shared: shared.clone(),
@@ -223,6 +247,7 @@ impl Engine {
 
         let controller = Controller {
             commands: command_tx,
+            second: Some(second_tx),
             retired: retired_rx,
             retired_grids: grids_rx,
             shared,
@@ -386,7 +411,7 @@ impl Engine {
     }
 
     fn apply_commands(&mut self) {
-        while let Ok(command) = self.commands.pop() {
+        while let Ok(command) = self.commands.pop().or_else(|_| self.second_commands.pop()) {
             match command {
                 Command::Load { deck, track } => {
                     let mut retired = Retired::default();

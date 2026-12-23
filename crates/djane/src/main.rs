@@ -5,6 +5,9 @@ mod app;
 mod audio;
 mod browser;
 mod loader;
+mod midi;
+#[cfg(feature = "screenshot")]
+mod shot;
 mod trackpad;
 mod waveform;
 

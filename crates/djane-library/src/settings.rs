@@ -42,6 +42,11 @@ impl Paths {
         self.config_dir.join("settings.toml")
     }
 
+    /// Which control of a MIDI controller does what.
+    pub fn midi_mapping_file(&self) -> PathBuf {
+        self.config_dir.join("midi.toml")
+    }
+
     pub fn library_index(&self) -> PathBuf {
         self.cache_dir.join("library-index.json")
     }

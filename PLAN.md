@@ -14,7 +14,8 @@ KP3 checks (waiting for the KP3) and the 30-minute run. Milestone 2 is done and
 confirmed by hand. Milestone 3 is done and confirmed by hand, except for the key
 check, which is put off. Milestones 4 and 5 are done and confirmed by hand.
 Milestone 6 is done: scratching is confirmed by hand, a few nudge checks are
-still open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
+still open. Milestone 7 (MIDI in) is built and tested against a pretend
+controller; its checks with the KP3 are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
 that those checks settle before anything is built on them.
 
 ---
@@ -99,8 +100,10 @@ formats other than MP3 (the decoder supports more; enabling them later is cheap)
 ```
 
 Rules for the audio callback: no allocation, no locks, no file or MIDI I/O.
-Commands arrive over a single-producer queue; decoded tracks are handed over as
-ready-made buffers and returned to a worker thread to be freed.
+Commands arrive over two single-producer queues, one from the window and one
+from the MIDI thread (so that a pad or crossfader on a controller does not wait
+for the window); decoded tracks are handed over as ready-made buffers and
+returned to a worker thread to be freed.
 
 ### Workspace layout
 
@@ -111,7 +114,7 @@ djane/
     djane-analysis/       decode, beat/tempo and key analysis, waveform peaks, sidecar I/O
     djane-engine/         decks, resampler, key-lock, scratch model, EQ, crossfader, routing
     djane-audio/          audio devices: find an output, run the engine on it
-    djane-midi/           MIDI input mapping + learn, MIDI clock generator
+    djane-midi/           MIDI input, mapping + learn, the pad's modes; MIDI clock generator (milestone 8)
     djane-library/        folder scan, tag reading, search index, playlists, settings
     djane/                the app: egui UI, config, wiring  (binary)
     djane-cli/            `devices`, `tone`, `play`, `mix`, `midi-monitor`, `analyze`, `sidecars`,
@@ -297,22 +300,75 @@ keeps its state and reopens when the device returns. With a 2-channel device
 
 ### KP3 (MIDI)
 
-The KP3's factory settings send pad X as CC 12, pad Y as CC 13 and touch on/off
-as CC 92; these ship as the default mapping. Every mapping is also assignable by
-MIDI-learn (click a control, move the pad), which covers a KP3 with changed
-settings, its other controls (level slider, FX depth knob, buttons), and other
-controllers. EQ knobs, kills and deck levels are learnable like everything else.
+As built in milestone 7.
 
-Two pad modes, switched from the UI or a mapped KP3 button:
+**Ports.** The app listens to every MIDI input there is, on any channel, and
+looks once a second for ports that have come or gone; there is nothing to
+select. The mixer strip names the ports and has a lamp that lights when
+anything arrives. Messages that are not controllers or notes (clock, active
+sensing) are ignored.
 
-- **Crossfade mode** — X is the crossfader, absolute.
-- **Scratch mode** — touching grabs the selected deck; X moves the record
-  (pad width = configurable amount of audio, default one beat); Y is the
-  crossfader with the cut curve, so one finger can scratch and cut. Releasing lets
-  the deck spin back up.
+**Mapping.** The KP3's factory settings send pad X as CC 12, pad Y as CC 13 and
+touch on/off as CC 92 (**VERIFY** with `midi-monitor`, milestone 0); these are
+the mapping the app starts with. "Mapping…" in the mixer strip opens a window
+listing everything that can be mapped: press Learn next to an entry, then move
+the knob or press the button. A control does one thing and a thing has one
+control; Clear unmaps, "KP3 preset" starts over. The mapping is kept in
+`midi.toml` in the settings folder:
 
-MIDI devices are hot-pluggable. With no pad present, nothing changes in the UI
-except the MIDI indicator.
+```toml
+pad_width_beats = 1.0
+
+[[map]]
+control = "cc 12"      # or "note 36"
+does = "pad.x"
+```
+
+What can be mapped: the pad (`pad.x`, `pad.y`, `pad.touch`), the pad's mode
+(`pad.fade`, `pad.scratch_a`, `pad.scratch_b`, `pad.next`), `crossfader`,
+`cue_mix`, `headroom`, and per deck (`deck_a.…`, `deck_b.…`) `play`, `cue`,
+`sync`, `hold`, `key_lock`, `load_next`, `pitch`, `level`, `eq_low`, `eq_mid`,
+`eq_high`, `kill_low`, `kill_mid`, `kill_high`.
+
+- A button is a key (note-on), or a controller going from below 64 to 64 or
+  above; holding it or letting go does nothing more.
+- A knob sets its target to where the knob is, at once (no pick-up: the value
+  jumps if the knob and the screen disagree). EQ and pitch knobs are exactly
+  flat / zero at the knob's middle step (64). A pitch knob covers the range the
+  deck's pitch control is set to.
+
+**The pad's three modes**, chosen in the mixer strip or by mapped buttons:
+
+- **Crossfade** — X is the crossfader, absolute: left is deck A.
+- **Scratch A / Scratch B** — a finger on the pad is a hand on that deck's
+  record, with the same engine path as the mouse (section 4). Where the finger
+  comes down, the record stays; from there it follows the finger, right being
+  forward. The full width of the pad is `pad_width_beats` beats of that deck's
+  track (default one; 120 BPM is assumed for a track without a tempo), so one of
+  the pad's 127 steps is about 4 ms of track. Lifting the finger lets go: a
+  playing deck carries on, or goes back in step if it was (section 4).
+  Y works the crossfader over half its travel: at the bottom the scratched deck
+  is silent, at the top the crossfader is in the middle; the other deck is never
+  cut. With the Cut curve that makes Y a switch near the bottom of the pad. To
+  scratch without it, clear "Pad: up–down" in the mapping.
+
+The sound follows the finger by 30 ms (`SCRATCH_DELAY_S`): the engine replays
+the pad's reports that much later so that it always has the next one to move
+toward. **VERIFY** with the KP3 how often it reports; the delay can come down
+to a little over that gap.
+
+**Timing.** The pad and the crossfader go from the MIDI thread straight to the
+engine through a second command queue, without waiting for the window; the
+window is told where the crossfader went. Buttons and knobs go through the
+window, which is woken for them.
+
+**Plugging.** A controller is found within a second of being plugged in. Pulled
+out, it is dropped the same way; if a finger was on the pad, the record is let
+go. Nothing else changes.
+
+`cargo run -p djane-midi --example pretend_pad -- 12=100 wait=20 loop` is a
+pretend controller (a virtual MIDI port that sends what its arguments say), for
+trying all this without hardware.
 
 ### Mouse / touchpad
 
@@ -599,6 +655,7 @@ to the OS.
 │ EQ   low ━●━   mid ━●━   high ━●━             │ EQ  low ━●━  mid ━●━  high ━●━        │
 ├───────────────────────────────────────────────┴───────────────────────────────────────┤
 │   A ━━━━━━━━●━━━━━━━━ B   curve: blend|cut   cue mix ━●━   clock: 127.4  ● master A   │
+│   ● MIDI: M4   Pad: crossfade | scratch A | scratch B   Mapping…                      │
 ├──────────── PLAYLIST A ───────┬───────────── LIBRARY ─────────┬──────── PLAYLIST B ───┤
 │ 1 Track …        8A  126.0    │ search: ______________        │ 1 Track …  11B 128.0  │
 │ 2 Track …        7A  124.5    │ Artist – Title     8B  125.0  │ 2 Track …   analysing │
@@ -620,7 +677,7 @@ Each milestone ends with something that can be run and checked.
 | 4 | **Tempo and key match** — BPM and key in playlists, tempo-range and key-compatibility marks, SYNC with beat and bar alignment | SYNC brings two analysed tracks into step and they stay in step for a full minute; tracks compatible in key with the playing deck are marked |
 | 5 | **Key-lock** — stretcher path, look-ahead feeding, path switching, KEY switch and default setting | At +6 % a test tone keeps its frequency; a click track through the stretcher stays within 1 ms of its grid over 5 min; toggling KEY while playing makes no click; both decks stretching fit in the 256-frame budget with margin |
 | 6 | **Scratch by mouse/touchpad** — held/motor model, drag on waveform, nudge by scroll | Dragging is glitch-free forward and backward, with KEY on and off; release resumes cleanly |
-| 7 | **MIDI in** — port selection, hot-plug, MIDI-learn, KP3 preset, the two pad modes | Crossfade and scratch from the KP3; unplugging it mid-play changes nothing audible |
+| 7 | **MIDI in** — all input ports, hot-plug, MIDI-learn, KP3 preset, the pad modes | Crossfade and scratch from the KP3; unplugging it mid-play changes nothing audible |
 | 8 | **MIDI clock** — clock thread, Start on ONE, master selection, offset, `clock-test` | Sampler follows tempo changes and stays on the bar for 10 min; measured jitter under 1 ms |
 | 9 | **Live-ready** — device-loss recovery, settings screen, key map, `.app` bundle, Linux build | A full rehearsal set without touching the terminal; `cargo build` passes on Linux and the 4-channel output works there |
 
@@ -907,6 +964,52 @@ and not tried again:
 - [ ] A sideways stroke that wanders a little up or down stays a nudge, and the
       other way round.
 
+### Milestone 7 checklist
+
+Built and checked on this Mac, without MIDI hardware:
+
+- [x] `djane-midi`: messages, the mapping and its file, the pad's modes, the
+      router, the listener. 21 unit tests.
+- [x] Three tests with a virtual MIDI port standing in for a controller, through
+      the system's MIDI service into a real engine: the pad's X moves the
+      crossfader (the right deck is heard at each end), a finger sliding half
+      the pad moves the record half the pad's width (within 10 ms of track), a
+      controller is found when plugged in, dropped when pulled out, found again,
+      and a record held by a finger is let go when the controller is pulled out.
+- [x] The same through the app, with the pretend controller and pictures of the
+      window (silent Soundflower device, test data): the port is listed next to
+      the M4's, the lamp lights, the crossfader slider goes where the pad's X
+      is; a mapped key steps the pad mode to Scratch A, and a slide of 87 steps
+      moves deck A's playhead by 0.3 s (0.31 s expected at 133.5 BPM); Learn
+      gives the moved control to the chosen entry, takes it from the one that
+      had it, and writes `midi.toml`.
+- [x] The mapping window and the new line in the mixer strip fit the window;
+      the mapping window opens clear of the pad buttons.
+- [x] 230 tests pass in the workspace; clippy is clean.
+
+Not checked: the mapped knobs and buttons other than the pad, the crossfader
+and "Pad mode: next", through the app. The router's tests cover what they
+report; what the window then does with it (`midi_control` and `midi_press` in
+`app.rs`) has no test and was not tried.
+
+Open, needs the KP3 (KP3 MIDI OUT into the M4's MIDI IN):
+
+- [ ] The mixer strip shows "MIDI: M4" and the lamp lights when the pad is
+      touched. If not, `djane-cli midi-monitor` shows what the KP3 sends, and
+      the mapping can be learned to match.
+- [ ] Crossfade mode: the pad's X is the crossfader, left is deck A, and it
+      feels immediate.
+- [ ] Scratch A / B: the record follows the finger, right is forward; lifting
+      the finger lets go and a playing deck carries on (or returns in step).
+- [ ] Is one beat per pad width right? ("Pad width when scratching" in the
+      mapping window.) Is the 30 ms between finger and sound acceptable?
+- [ ] Y in scratch mode: the bottom of the pad cuts the scratched deck. Useful,
+      or better off?
+- [ ] Learn a KP3 button for "Pad mode: next", and the level slider or a knob
+      for something; restart the app and they are still mapped.
+- [ ] Pull the KP3's MIDI cable (or the M4's USB) while playing: the music
+      carries on; plug it back in and the pad works again within a second.
+
 ### Testing
 
 - Engine: rendered offline in unit tests — unity-speed playback with flat EQ is
@@ -918,6 +1021,9 @@ and not tried again:
 - Generated audio only proves the analysis is wired correctly. How well tempo and
   key detection do on real music is judged on your library, by spot-checking
   tracks whose tempo and key you know.
+- MIDI in: the router and the pad are tested with hand-written messages; the
+  listener with a virtual MIDI port, which goes through the system's MIDI
+  service (those tests pass without doing anything where there is none).
 - MIDI clock: tick scheduling tested against a fake clock; real jitter measured by
   loopback.
 - A 30-minute soak run (two decks, analysis running in the background) before

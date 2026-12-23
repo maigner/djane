@@ -14,12 +14,14 @@ use djane_engine::{
 };
 use djane_library::meta::file_stem;
 use djane_library::settings::Paths;
+use djane_midi::{DeckControl, Event as MidiEvent, PadMode, Target};
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, vec2};
 
 use crate::analysis::{Analyser, Status};
 use crate::audio::Audio;
 use crate::browser::{AuditionView, Browser, DragItem, Reference, Request, TrackFacts, View};
 use crate::loader::{self, LoadResult, Loaded, Purpose};
+use crate::midi::{Midi, bipolar};
 use crate::trackpad::{self, DeckView, ScrollGesture, ScrollWatch};
 use crate::waveform::{self, Peaks};
 
@@ -187,6 +189,8 @@ pub struct App {
     /// Two fingers on the trackpad: the strokes, and what they do to a deck.
     scroll: ScrollWatch,
     gesture: ScrollGesture,
+    /// MIDI controllers.
+    midi: Midi,
     crossfader: f32,
     curve: Curve,
     cue_mix: f32,
@@ -208,6 +212,7 @@ impl App {
         let wake = ctx.clone();
         let analyser = Analyser::new(store, move || wake.request_repaint());
 
+        let midi_mapping_file = options.paths.midi_mapping_file();
         let browser = Browser::new(options.paths, options.music_folder, ctx);
         let quality = match browser.settings().key_lock_quality.trim().to_lowercase().as_str() {
             "light" => KeyLockQuality::Light,
@@ -215,6 +220,14 @@ impl App {
         };
         let mut audio = Audio::new(quality);
         audio.start(options.device.as_deref());
+
+        let wake = ctx.clone();
+        let midi = Midi::new(
+            audio.take_second_sender(),
+            audio.shared().clone(),
+            midi_mapping_file,
+            move || wake.request_repaint(),
+        );
 
         let (loads_tx, loads_rx) = channel();
         let mut app = App {
@@ -228,6 +241,7 @@ impl App {
             was_playing: [false; 2],
             scroll: ScrollWatch::default(),
             gesture: ScrollGesture::default(),
+            midi,
             crossfader: 0.5,
             curve: Curve::Blend,
             cue_mix: 0.0,
@@ -513,6 +527,129 @@ impl App {
     }
 
     /// Carry out a grid or key correction on a deck's track and save it.
+    /// What a MIDI controller asked for since the last frame.
+    fn midi(&mut self, ctx: &egui::Context) {
+        // The pad's width is set in beats; a beat's length is the track's.
+        let beats = self.midi.pad_width_beats();
+        let pad_width_s = DeckId::ALL.map(|deck| {
+            let tempo = self.decks[deck.index()]
+                .track
+                .as_ref()
+                .and_then(|t| t.sidecar.as_ref())
+                .and_then(|s| s.tempo.as_ref());
+            beats * 60.0 / tempo.map_or(120.0, |t| t.bpm).max(30.0)
+        });
+        for event in self.midi.poll(pad_width_s) {
+            match event {
+                MidiEvent::Crossfader(position) => self.crossfader = position,
+                MidiEvent::Control { target, value } => self.midi_control(target, value),
+                MidiEvent::Press { target } => self.midi_press(target, ctx),
+                MidiEvent::Learned(_) => {}
+            }
+        }
+    }
+
+    /// A knob or slider on the controller was moved to `value`, 0..1.
+    fn midi_control(&mut self, target: Target, value: f32) {
+        match target {
+            Target::CueMix => {
+                self.cue_mix = value;
+                self.audio.send(Command::SetCueMix(value));
+            }
+            Target::Headroom => {
+                self.headroom_db = -12.0 * (1.0 - value);
+                self.audio.send(Command::SetHeadroom(10f32.powf(self.headroom_db / 20.0)));
+            }
+            Target::Deck(id, control) => {
+                let deck = &mut self.decks[id.index()];
+                let band = match control {
+                    DeckControl::EqLow => Some(Band::Low),
+                    DeckControl::EqMid => Some(Band::Mid),
+                    DeckControl::EqHigh => Some(Band::High),
+                    _ => None,
+                };
+                if let Some(band) = band {
+                    // The knob's middle is flat, exactly.
+                    let b = band as usize;
+                    deck.eq[b] = 0.5 + 0.5 * bipolar(value);
+                    let gain = if deck.kill[b] { 0.0 } else { eq_gain(deck.eq[b]) };
+                    self.audio.send(Command::SetEq { deck: id, band, gain });
+                } else if control == DeckControl::Level {
+                    deck.level = value;
+                    self.audio.send(Command::SetLevel { deck: id, gain: level_gain(value) });
+                } else if control == DeckControl::Pitch {
+                    // The knob covers the range the pitch control is set to.
+                    deck.pitch_percent = bipolar(value) * deck.pitch_range;
+                    let speed = speed_from_percent(deck.pitch_percent);
+                    self.audio.send(Command::SetSpeed { deck: id, speed });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A button on the controller was pressed.
+    fn midi_press(&mut self, target: Target, ctx: &egui::Context) {
+        let (id, control) = match target {
+            Target::PadFade => return self.midi.pad_mode = PadMode::Fade,
+            Target::PadScratchA => return self.midi.pad_mode = PadMode::Scratch(DeckId::A),
+            Target::PadScratchB => return self.midi.pad_mode = PadMode::Scratch(DeckId::B),
+            Target::PadNext => return self.midi.pad_mode = self.midi.pad_mode.next(),
+            Target::Deck(id, control) => (id, control),
+            _ => return,
+        };
+        let index = id.index();
+        let state = self.audio.shared().deck(id);
+        let (playing, held, key_lock) = (state.is_playing(), state.sync_hold(), state.key_lock());
+        let can_sync = self.can_sync();
+        let kill = match control {
+            DeckControl::KillLow => Some(Band::Low),
+            DeckControl::KillMid => Some(Band::Mid),
+            DeckControl::KillHigh => Some(Band::High),
+            _ => None,
+        };
+        match control {
+            DeckControl::Play if self.decks[index].track.is_some() => {
+                self.audio.send(Command::SetPlaying { deck: id, playing: !playing });
+            }
+            DeckControl::Cue => {
+                let deck = &mut self.decks[index];
+                deck.cue = !deck.cue;
+                let on = deck.cue;
+                self.audio.send(Command::SetCue { deck: id, on });
+            }
+            DeckControl::Sync if can_sync => self.audio.send(Command::Sync { deck: id }),
+            DeckControl::Hold if can_sync || held => {
+                self.audio.send(Command::SetSyncHold { deck: id, on: !held });
+            }
+            DeckControl::KeyLock => {
+                self.audio.send(Command::SetKeyLock { deck: id, on: !key_lock });
+            }
+            DeckControl::LoadNext => {
+                if let Some(path) = self.browser.advance(id) {
+                    self.load_to_deck(id, path, ctx);
+                }
+            }
+            _ => {
+                if let Some(band) = kill {
+                    let deck = &mut self.decks[index];
+                    let b = band as usize;
+                    deck.kill[b] = !deck.kill[b];
+                    let gain = if deck.kill[b] { 0.0 } else { eq_gain(deck.eq[b]) };
+                    self.audio.send(Command::SetEq { deck: id, band, gain });
+                }
+            }
+        }
+    }
+
+    /// Whether both decks have a tempo and a beat grid, so that one can be
+    /// matched to the other.
+    fn can_sync(&self) -> bool {
+        self.decks.iter().all(|d| {
+            d.track.as_ref().and_then(|t| t.sidecar.as_ref()).is_some_and(|s| s.tempo.is_some() && s.grid.is_some())
+        })
+    }
+
     fn apply_edit(&mut self, index: usize, edit: GridEdit, position_s: f64, playing: bool) {
         let deck = &mut self.decks[index];
         let Some(track) = &mut deck.track else {
@@ -739,9 +876,7 @@ impl App {
                 deck.pitch_range = next_pitch_range(deck.pitch_range);
             }
         }
-        let can_sync = self.decks.iter().all(|d| {
-            d.track.as_ref().and_then(|t| t.sidecar.as_ref()).is_some_and(|s| s.tempo.is_some() && s.grid.is_some())
-        });
+        let can_sync = self.can_sync();
 
         let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1086,6 +1221,8 @@ impl App {
                 });
                 ui.label(RichText::new("CLIP").strong().color(lamp));
             });
+
+            self.midi.strip(ui);
         });
     }
 }
@@ -1095,7 +1232,10 @@ impl eframe::App for App {
         while let Ok(load) = self.loads_rx.try_recv() {
             self.finish_load(load);
         }
+        #[cfg(feature = "screenshot")]
+        crate::shot::step(ctx);
         self.trackpad(ctx);
+        self.midi(ctx);
         self.handle_dropped_files(ctx);
         self.browser.poll();
         if self.analyser.poll() {
@@ -1162,6 +1302,8 @@ impl eframe::App for App {
                 self.handle(request, ui.ctx());
             }
         });
+
+        self.midi.window(ui.ctx());
 
         // Keep playheads and meters moving.
         let shared = self.audio.shared();

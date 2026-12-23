@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use djane_audio::cpal::{self, Host};
 use djane_audio::{EngineStream, OutputInfo};
-use djane_engine::{Command, Controller, Engine, KeyLockQuality, Routing, Shared};
+use djane_engine::{
+    Command, CommandSender, Controller, Engine, KeyLockQuality, Routing, Shared,
+};
 
 /// Buffer size asked of the device, in frames.
 const BUFFER_FRAMES: u32 = 256;
@@ -78,6 +80,12 @@ impl Audio {
 
     pub fn shared(&self) -> &Arc<Shared> {
         self.ctl.shared()
+    }
+
+    /// The engine's second way in for commands, for the MIDI thread. There
+    /// is one; this gives it out once.
+    pub fn take_second_sender(&mut self) -> Option<CommandSender> {
+        self.ctl.take_second_sender()
     }
 
     pub fn send(&mut self, command: Command) {

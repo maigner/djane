@@ -11,11 +11,16 @@ djane-analysis = { version = "0.1.0", path = "../djane-analysis" }
 djane-audio = { version = "0.1.0", path = "../djane-audio" }
 djane-engine = { version = "0.1.0", path = "../djane-engine" }
 djane-library = { version = "0.1.0", path = "../djane-library" }
+djane-midi = { version = "0.1.0", path = "../djane-midi" }
 eframe = "0.35.0"
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
 libc = "0.2.192"
 rfd = "0.18.0"
 
 [features]
-# Build with the OpenGL renderer and eframe's screenshot hook: running with
-# EFRAME_SCREENSHOT_TO=<file.png> then saves the window's first frames and exits.
-screenshot = ["eframe/glow", "eframe/__screenshot"]
+# For pictures of the window, to check its layout. Running with
+# EFRAME_SCREENSHOT_TO=<file.png> saves the window's second frame and exits
+# (eframe's own hook, OpenGL renderer only); DJANE_SHOT_TO=<file.png> saves a
+# later frame, DJANE_SHOT_AFTER=<frames> says which (default 12), for windows
+# that need a few frames to settle.
+screenshot = ["eframe/glow", "eframe/__screenshot", "dep:image"]

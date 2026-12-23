@@ -1157,7 +1157,9 @@ dependencies = [
  "djane-audio",
  "djane-engine",
  "djane-library",
+ "djane-midi",
  "eframe",
+ "image",
  "libc",
  "rfd",
 ]
@@ -1216,6 +1218,17 @@ dependencies = [
  "serde_json",
  "toml",
  "unicode-normalization",
+]
+
+[[package]]
+name = "djane-midi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "djane-engine",
+ "midir",
+ "serde",
+ "toml",
 ]
 
 [[package]]
