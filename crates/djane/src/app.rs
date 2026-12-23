@@ -223,6 +223,13 @@ pub struct App {
 
 impl App {
     pub fn new(options: Options, ctx: &egui::Context) -> Self {
+        // Scroll bars get a strip of their own beside the lists. The
+        // library's usual kind floats over the right-hand end of the rows
+        // and widens under the pointer, which is where the rows' buttons
+        // are.
+        ctx.all_styles_mut(|style| {
+            style.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, ..egui::style::ScrollStyle::solid() };
+        });
 
         // Sidecars go next to the tracks; this folder is for tracks whose
         // own folder cannot be written to.

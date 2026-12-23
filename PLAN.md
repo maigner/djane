@@ -725,6 +725,10 @@ trying the clock without hardware.
   deck, optional auto-load of the next track when a deck ends. Saved as
   `playlist-a.m3u8` / `playlist-b.m3u8`; any `.m3u8` can be opened or saved under
   another name.
+- The lists' scroll bars have a strip of their own at the right, beside the
+  rows' buttons, and are there whenever a list is longer than its panel. (At
+  first they floated over the right-hand end of the rows and widened under the
+  pointer, which got in the way of the B and × buttons.)
 - The next track in each playlist is decoded ahead of time so loading is instant.
   Together with the two decks and a preview, up to five decoded tracks are held
   in memory, about 130 MB each for a six-minute track.
