@@ -1253,7 +1253,8 @@ Built and checked on this Mac:
 - [x] The bundle: `scripts/bundle-macos.sh` builds `djane.app` (19 MB, only
       system libraries, valid `Info.plist`, signed ad hoc); started the way
       Finder starts it, on the silent device with a test settings folder, it
-      runs (6 % of a processor core when idle, 220 MB with one track loaded).
+      runs (1 to 6 % of a processor core when idle in two tries, 220 to 230 MB
+      with one track loaded).
 - [x] Linux (Debian 12 in a virtual machine, Rust 1.93.1): the workspace
       builds, 260 tests pass, clippy is clean; a build with only `pkg-config`,
       `libasound2-dev` and `libclang-dev` added to a Rust installation passes
