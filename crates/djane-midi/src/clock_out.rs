@@ -20,6 +20,8 @@ const STEER_EVERY_NS: u64 = 5_000_000;
 /// The thread sleeps until this long before a tick and waits out the rest
 /// awake, because a sleep ends late by a varying fraction of a millisecond.
 const AWAKE_BEFORE_NS: u64 = 1_000_000;
+/// Between ticks the thread never sleeps closer to the next tick than this.
+const SLEEP_SHORT_OF_TICK_NS: u64 = 2_000_000;
 /// A tick this late is not sent any more: the thread was held up (the
 /// computer slept, say), and a burst of old ticks would help nobody.
 const GIVE_UP_AFTER_NS: u64 = 250_000_000;
@@ -335,13 +337,38 @@ fn wait_until(due_ns: u64) {
     }
 }
 
-/// Ask the system to run this thread ahead of ordinary work, so that its
-/// sleeps end on time.
+/// Ask the system to run this thread on time, ahead of ordinary work: it
+/// has to wake within a fraction of a millisecond, also when every
+/// processor is busy.
 fn raise_priority() {
     #[cfg(target_os = "macos")]
-    // SAFETY: changes the scheduling class of the calling thread only.
+    // SAFETY: both calls change the scheduling of the calling thread only,
+    // and are given structures of the size they expect.
+    // (The libc crate marks the time-base call as moved to another crate;
+    // it is the system's own function either way.)
+    #[allow(deprecated)]
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+        // The class audio threads run in: the thread says how much work it
+        // does how often, and is then run when it asks to be.
+        let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
+        libc::mach_timebase_info(&mut timebase);
+        let ticks = |ns: u64| (ns * timebase.denom.max(1) as u64 / timebase.numer.max(1) as u64) as u32;
+        let mut policy = libc::thread_time_constraint_policy_data_t {
+            period: ticks(STEER_EVERY_NS),
+            computation: ticks(AWAKE_BEFORE_NS + 200_000),
+            constraint: ticks(AWAKE_BEFORE_NS + 500_000),
+            preemptible: 1,
+        };
+        let set = libc::thread_policy_set(
+            libc::pthread_mach_thread_np(libc::pthread_self()),
+            libc::THREAD_TIME_CONSTRAINT_POLICY as libc::thread_policy_flavor_t,
+            (&raw mut policy).cast(),
+            libc::THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+        );
+        if set != 0 {
+            // Second best: ahead of ordinary work, at least.
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+        }
     }
 }
 
@@ -394,7 +421,13 @@ fn run(engine: &Shared, control: &Mutex<Control>, cells: &Cells, outputs: &Mutex
                 cells.ticks.fetch_add(1, Ordering::Relaxed);
                 cells.worst_late_us.fetch_max((late_ns / 1000) as u32, Ordering::Relaxed);
             }
-            _ => std::thread::sleep(Duration::from_nanos(STEER_EVERY_NS)),
+            // Look at the decks again in a while, but be back well before
+            // the next tick: a sleep may end late.
+            Some(due) => {
+                let nap = (due - now).saturating_sub(SLEEP_SHORT_OF_TICK_NS).clamp(200_000, STEER_EVERY_NS);
+                std::thread::sleep(Duration::from_nanos(nap));
+            }
+            None => std::thread::sleep(Duration::from_nanos(STEER_EVERY_NS)),
         }
     }
 }

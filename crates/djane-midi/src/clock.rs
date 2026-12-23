@@ -203,14 +203,16 @@ impl Clock {
         self.rate = self.tempo * (1.0 + trim);
     }
 
-    /// When the next tick is due, or `None` while there is no tempo.
+    /// When the next tick is due, or `None` while there is no tempo. This
+    /// may be in the past: a tick that is overdue still knows when it
+    /// should have gone.
     pub fn next_due_ns(&self) -> Option<u64> {
         if self.rate <= 0.0 {
             return None;
         }
         let beats = self.next_tick as f64 / TICKS_PER_BEAT as f64 - self.phase;
-        let wait_ns = (beats / self.rate * 1e9).max(0.0);
-        Some(self.at_ns + wait_ns as u64)
+        let due_ns = self.at_ns as f64 + beats / self.rate * 1e9;
+        Some(due_ns.max(0.0) as u64)
     }
 
     /// The next tick's time has come: what to send, in order.
@@ -218,8 +220,11 @@ impl Clock {
         let Some(due_ns) = self.next_due_ns() else {
             return [None; 2];
         };
+        // The clock is at this tick's place at the time the tick was due,
+        // whenever it is really sent. Taking the time of sending instead
+        // would push every later tick back by as much as this one is late.
         self.phase = self.next_tick as f64 / TICKS_PER_BEAT as f64;
-        self.at_ns = self.at_ns.max(due_ns);
+        self.at_ns = due_ns;
         self.next_tick += 1;
 
         // Start goes out a tick ahead of the ONE: a sampler starts on the
@@ -562,6 +567,43 @@ mod tests {
         run(&mut clock, 8 * S, 9 * S, |now| report(Some(a), None, now, 12 * MS, 0.0));
         assert_eq!(clock.master(), None);
         assert!(clock.bpm().is_some(), "the tempo stays");
+    }
+
+    #[test]
+    fn a_thread_that_wakes_late_does_not_push_the_clock_late() {
+        let mut clock = Clock::default();
+        let deck = Playing { one_ns: 0, bps: 2.1 };
+        clock.start();
+        // The thread running the clock gets to each tick up to 4 ms after
+        // it was due, as on a busy machine.
+        let mut seed = 99u64;
+        let mut now = S;
+        let (mut due_times, mut sent_times) = (Vec::new(), Vec::new());
+        while now < 21 * S {
+            clock.steer(&report(Some(deck), None, now, 12 * MS, 0.5), now);
+            match clock.next_due_ns() {
+                Some(due) if due <= now + 5 * MS => {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let late = (seed >> 33) % (4 * MS);
+                    now = now.max(due + late);
+                    // As the thread does: look at the decks, then send.
+                    clock.steer(&report(Some(deck), None, now, 12 * MS, 0.5), now);
+                    let due = clock.next_due_ns().unwrap();
+                    assert!(clock.tick()[0].is_some());
+                    due_times.push(due);
+                    sent_times.push(now);
+                }
+                _ => now += 5 * MS,
+            }
+        }
+        // 20 s at 2.1 beats a second: no tick lost, none doubled.
+        assert!((due_times.len() as i64 - 1008).abs() <= 1, "{}", due_times.len());
+        for (due, sent) in due_times.iter().zip(&sent_times).skip(48) {
+            // Each tick knows when it should have gone, on the beat, and
+            // goes no later than the thread was late: nothing adds up.
+            assert!(off_beat_s(&deck, *due).abs() < 1e-4, "due {} s off the beat", off_beat_s(&deck, *due));
+            assert!(*sent >= *due && *sent - *due <= 4 * MS, "sent {} ns after it was due", *sent - *due);
+        }
     }
 
     #[test]
