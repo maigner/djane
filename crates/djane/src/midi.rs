@@ -163,19 +163,26 @@ impl Midi {
             let (dot, response) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.0, lamp);
             response.on_hover_text("Lights up when a controller sends");
-            match (&self.input, self.ports.as_slice()) {
-                (None, _) => {
+            // What is wrong goes into the hover text: the strip is short.
+            let problem = self.input.as_ref().and_then(|i| i.error.clone());
+            match (&self.input, self.ports.as_slice(), problem) {
+                (None, _, _) => {
                     ui.colored_label(ui.visuals().error_fg_color, "MIDI is not available");
                 }
-                (Some(_), []) => {
+                (Some(_), [], Some(problem)) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, "MIDI is not available")
+                        .on_hover_text(problem);
+                }
+                (Some(_), [], None) => {
                     ui.weak("No MIDI controller");
                 }
-                (Some(_), ports) => {
-                    ui.add(egui::Label::new(format!("MIDI: {}", ports.join(", "))).truncate());
+                (Some(_), ports, problem) => {
+                    let names = ui.add(egui::Label::new(format!("MIDI: {}", ports.join(", "))).truncate());
+                    if let Some(problem) = problem {
+                        ui.colored_label(ui.visuals().warn_fg_color, "!").on_hover_text(problem);
+                        names.on_hover_text("One controller could not be listened to");
+                    }
                 }
-            }
-            if let Some(message) = self.input.as_ref().and_then(|i| i.error.as_ref()) {
-                ui.colored_label(ui.visuals().warn_fg_color, message);
             }
 
             ui.separator();

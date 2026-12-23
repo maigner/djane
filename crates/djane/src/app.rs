@@ -979,7 +979,9 @@ impl App {
                         "{message}. The decks carry on from where they are as soon as it is \
                          back. To play on another device, choose it under Output."
                     )),
-                _ => ui.colored_label(error, format!("No sound: {message}")),
+                _ => ui
+                    .add(egui::Label::new(RichText::new(format!("No sound: {message}")).color(error)).truncate())
+                    .on_hover_text(message),
             };
             return;
         }

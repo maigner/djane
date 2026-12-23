@@ -154,6 +154,13 @@ fn a_read_only_music_folder_uses_the_fallback_folder() {
     let with_fallback = Store { fallback_dir: Some(fallback.clone()) };
 
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // The system administrator's account may write anywhere, read-only or
+    // not; tests run under it (in a container, say) cannot try this.
+    if std::fs::write(dir.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: this account can write to read-only folders");
+        return;
+    }
     let result = analyse_file(&with_fallback, &track, false);
     let without = analyse_file(&store(), &track, false);
     let reread = with_fallback.read(&track);
@@ -280,4 +287,23 @@ fn a_key_set_by_hand_is_kept() {
     s.set_key(Key { tonic: 9, minor: true });
     assert!(s.key_is_edited() && !s.needs_key());
     assert_eq!(s.key.as_ref().unwrap().camelot, "8A");
+}
+
+/// Numbers come back from the file exactly as they went in, whatever
+/// their digits: these are ones that a quicker way of reading gets wrong
+/// in the last place.
+#[test]
+fn numbers_survive_the_file_to_the_last_digit() {
+    let (_dir, track) = workspace("digits");
+    let mut sidecar = analyse_file(&store(), &track, false).unwrap();
+    let awkward = [
+        (124.99782213083289, 0.9655748944297444),
+        (133.48000000000002, 0.1 + 0.2),
+        (60.0 / 0.47, 1.0 / 3.0),
+    ];
+    for (bpm, one_s) in awkward {
+        assert!(sidecar.set_steady_tempo(bpm, one_s));
+        store().write(&track, &sidecar).unwrap();
+        assert_eq!(store().read(&track), Some(sidecar.clone()), "{bpm} {one_s}");
+    }
 }
