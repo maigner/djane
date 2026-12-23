@@ -884,26 +884,6 @@ impl App {
             }
 
             ui.separator();
-            ui.label("Routing");
-            let mut routing = self.audio.routing;
-            let name = |r: Routing| match r {
-                Routing::MasterCue => "Master 1/2 + cue 3/4",
-                Routing::TwoChannels => "Deck A 1/2 + deck B 3/4",
-                Routing::Stereo => "Master 1/2 only",
-            };
-            egui::ComboBox::from_id_salt("routing").selected_text(name(routing)).width(190.0).show_ui(
-                ui,
-                |ui| {
-                    for r in [Routing::MasterCue, Routing::TwoChannels, Routing::Stereo] {
-                        ui.selectable_value(&mut routing, r, name(r));
-                    }
-                },
-            );
-            if routing != self.audio.routing {
-                self.audio.set_routing(routing);
-            }
-
-            ui.separator();
             if ui.add(egui::Button::new("Settings…").selected(self.settings_window.open)).clicked() {
                 self.settings_window.open = !self.settings_window.open;
             }
@@ -944,6 +924,8 @@ impl App {
             settings: self.browser.settings(),
             music_folder: folder.as_deref(),
             paths: self.browser.paths(),
+            routing: self.audio.routing,
+            cue_outputs: self.audio.stream().map(|_| self.audio.has_cue_outputs()),
             buffer_frames: self.audio.buffer_frames(),
             sample_rate: self.audio.stream().map(|s| s.sample_rate),
             running_quality: &self.running_quality,
@@ -959,6 +941,7 @@ impl App {
                 Change::KeyLockQuality(quality) => {
                     self.browser.update_settings(|s| s.key_lock_quality = quality.into());
                 }
+                Change::Routing(routing) => self.audio.set_routing(routing),
                 Change::BufferFrames(frames) => {
                     self.audio.set_buffer_frames(frames);
                     self.browser.update_settings(|s| s.buffer_frames = frames);

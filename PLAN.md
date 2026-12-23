@@ -758,14 +758,15 @@ cue_mix = 0.0
 crossfader_curve = "blend"     # or "cut"
 ```
 
-- Remembered from one run to the next without asking: the output device and
-  routing chosen in the top bar, the headroom, the cue/master mix and the
-  crossfader's curve. (Not the crossfader's position, the levels, EQs or pitch:
+- Remembered from one run to the next without asking: the output device
+  chosen in the top bar, the routing chosen in the settings window, the
+  headroom, the cue/master mix and the crossfader's curve. (Not the crossfader's position, the levels, EQs or pitch:
   those start neutral.) They are saved a second after a change, and on closing.
 - The settings window ("Settings…" in the top bar) has the rest: the music
   folder, whether decks start with KEY on, the key-lock quality (from the next
-  start), the buffer size (at once, with a moment's interruption), the list of
-  keys, and a button that shows the settings folder.
+  start), the routing (at once; it was in the top bar until it was moved here,
+  being something set once), the buffer size (at once, with a moment's
+  interruption), the list of keys, and a button that shows the settings folder.
 - A device or music folder given on the command line (`--device`, `--library`)
   is for that run only and is not written to the settings.
 

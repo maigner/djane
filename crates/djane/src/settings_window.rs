@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use djane_engine::Routing;
 use djane_library::settings::{BUFFER_SIZES, Paths, Settings};
 use eframe::egui::{self, RichText};
 
@@ -14,6 +15,8 @@ pub enum Change {
     KeyLock(bool),
     /// "high" or "light".
     KeyLockQuality(&'static str),
+    /// What goes to which outputs.
+    Routing(Routing),
     BufferFrames(u32),
     /// Show a folder in the system's file manager.
     ShowFolder(PathBuf),
@@ -24,6 +27,10 @@ pub struct Facts<'a> {
     pub settings: &'a Settings,
     pub music_folder: Option<&'a Path>,
     pub paths: &'a Paths,
+    /// What goes to which outputs now.
+    pub routing: Routing,
+    /// Whether the device in use has outputs 3/4; `None` without a device.
+    pub cue_outputs: Option<bool>,
     /// The buffer size in use and the device's sample rate, if it runs.
     pub buffer_frames: u32,
     pub sample_rate: Option<u32>,
@@ -47,8 +54,8 @@ impl SettingsWindow {
         egui::Window::new("Settings")
             .open(&mut open)
             .default_width(460.0)
-            .default_pos([340.0, 90.0])
-            .default_height(480.0)
+            .default_pos([340.0, 40.0])
+            .default_height(640.0)
             .resizable(false)
             .show(ctx, |ui| contents(ui, facts, &mut changes));
         self.open = open;
@@ -82,12 +89,14 @@ fn contents(ui: &mut egui::Ui, facts: &Facts, changes: &mut Vec<Change>) {
     ui.separator();
     heading(ui, "Decks");
     let mut key_lock = settings.key_lock;
-    crate::theme::outline_tick_boxes(ui);
-    if ui
-        .checkbox(&mut key_lock, "Decks start with KEY (key-lock) on")
-        .on_hover_text("Applies when the app is started; KEY on each deck switches it at any time")
-        .changed()
-    {
+    // Boxes and rings to tick are small: they get an outline.
+    let ticked = ui.scope(|ui| {
+        crate::theme::outline_tick_boxes(ui);
+        ui.checkbox(&mut key_lock, "Decks start with KEY (key-lock) on")
+            .on_hover_text("Applies when the app is started; KEY on each deck switches it at any time")
+            .changed()
+    });
+    if ticked.inner {
         changes.push(Change::KeyLock(key_lock));
     }
     ui.horizontal(|ui| {
@@ -115,6 +124,39 @@ fn contents(ui: &mut egui::Ui, facts: &Facts, changes: &mut Vec<Change>) {
 
     ui.separator();
     heading(ui, "Audio");
+    ui.label("Routing");
+    for (routing, name, hint) in [
+        (
+            Routing::MasterCue,
+            "Master on 1/2, headphone cue on 3/4",
+            "The mix goes to outputs 1/2. Outputs 3/4 carry what the CUE buttons and the \
+             cue/master slider choose, for headphones.",
+        ),
+        (
+            Routing::TwoChannels,
+            "Deck A on 1/2, deck B on 3/4",
+            "Each deck on its own pair of outputs, for mixing on an external mixer. A \
+             deck's level and the crossfader still apply; CUE lets a deck through \
+             whatever the crossfader says.",
+        ),
+        (
+            Routing::Stereo,
+            "Master on 1/2 only",
+            "For a device with two outputs: the mix, and no headphone cue.",
+        ),
+    ] {
+        let chosen = ui.scope(|ui| {
+            crate::theme::outline_tick_boxes(ui);
+            ui.radio(facts.routing == routing, name).on_hover_text(hint).clicked()
+        });
+        if chosen.inner && facts.routing != routing {
+            changes.push(Change::Routing(routing));
+        }
+    }
+    if facts.routing != Routing::Stereo && facts.cue_outputs == Some(false) {
+        ui.colored_label(ui.visuals().warn_fg_color, "The output device in use has no outputs 3/4.");
+    }
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.label("Buffer");
         for frames in BUFFER_SIZES {
@@ -133,14 +175,14 @@ fn contents(ui: &mut egui::Ui, facts: &Facts, changes: &mut Vec<Change>) {
         "Smaller: less delay between hand and sound. Larger: less risk of dropouts. \
          Changing it interrupts the sound for a moment.",
     );
-    ui.weak("The output device and the routing are chosen in the bar at the top.");
+    ui.weak("The output device is chosen in the bar at the top.");
 
     ui.separator();
     heading(ui, "Keys");
     if let Some(message) = facts.keys_error {
         ui.colored_label(ui.visuals().warn_fg_color, message);
     }
-    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(96.0).show(ui, |ui| {
         egui::Grid::new("settings-keys").num_columns(2).striped(true).show(ui, |ui| {
             for (what, key) in facts.keys {
                 ui.label(what);
