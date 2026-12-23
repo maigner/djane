@@ -62,6 +62,8 @@ pub enum DeckControl {
     Sync,
     Hold,
     KeyLock,
+    /// The beat nearest the playhead becomes the ONE.
+    One,
     LoadNext,
     Pitch,
     Level,
@@ -73,12 +75,13 @@ pub enum DeckControl {
     KillHigh,
 }
 
-const DECK_CONTROLS: [(DeckControl, &str, &str); 14] = [
+const DECK_CONTROLS: [(DeckControl, &str, &str); 15] = [
     (DeckControl::Play, "play", "play / pause"),
     (DeckControl::Cue, "cue", "CUE (headphones)"),
     (DeckControl::Sync, "sync", "SYNC"),
     (DeckControl::Hold, "hold", "Hold"),
     (DeckControl::KeyLock, "key_lock", "KEY (key-lock)"),
+    (DeckControl::One, "one", "set the ONE"),
     (DeckControl::LoadNext, "load_next", "load next from playlist"),
     (DeckControl::Pitch, "pitch", "pitch"),
     (DeckControl::Level, "level", "level"),
@@ -94,6 +97,11 @@ const DECK_CONTROLS: [(DeckControl, &str, &str); 14] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Crossfader,
+    /// Buttons that put the crossfader at deck A's end, in the middle, and
+    /// at deck B's end.
+    CrossfaderA,
+    CrossfaderCentre,
+    CrossfaderB,
     CueMix,
     Headroom,
     /// Start the sampler on the next ONE, and stop it.
@@ -112,7 +120,7 @@ pub enum Target {
     Deck(DeckId, DeckControl),
 }
 
-const PLAIN_TARGETS: [(Target, &str, &str); 12] = [
+const PLAIN_TARGETS: [(Target, &str, &str); 15] = [
     (Target::PadX, "pad.x", "Pad: left–right"),
     (Target::PadY, "pad.y", "Pad: up–down"),
     (Target::PadTouch, "pad.touch", "Pad: touched"),
@@ -121,6 +129,9 @@ const PLAIN_TARGETS: [(Target, &str, &str); 12] = [
     (Target::PadScratchB, "pad.scratch_b", "Pad mode: scratch deck B"),
     (Target::PadNext, "pad.next", "Pad mode: next"),
     (Target::Crossfader, "crossfader", "Crossfader"),
+    (Target::CrossfaderA, "crossfader.a", "Crossfader: to deck A"),
+    (Target::CrossfaderCentre, "crossfader.centre", "Crossfader: to the middle"),
+    (Target::CrossfaderB, "crossfader.b", "Crossfader: to deck B"),
     (Target::CueMix, "cue_mix", "Headphones: cue / master"),
     (Target::Headroom, "headroom", "Headroom"),
     (Target::ClockStart, "clock.start", "Clock: start sampler on ONE"),
@@ -169,6 +180,7 @@ impl Target {
         match self {
             Target::PadFade | Target::PadScratchA | Target::PadScratchB | Target::PadNext => true,
             Target::ClockStart | Target::ClockStop => true,
+            Target::CrossfaderA | Target::CrossfaderCentre | Target::CrossfaderB => true,
             Target::Deck(_, control) => !matches!(
                 control,
                 DeckControl::Pitch
@@ -322,7 +334,7 @@ mod tests {
     #[test]
     fn every_target_has_its_own_name_and_label() {
         let all = Target::all();
-        assert_eq!(all.len(), 12 + 2 * 14);
+        assert_eq!(all.len(), 15 + 2 * 15);
         for target in &all {
             assert_eq!(Target::from_key(&target.key()), Some(*target), "{}", target.key());
             assert!(!target.label().contains('?') && !target.key().contains('?'));

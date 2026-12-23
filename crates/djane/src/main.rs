@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod browser;
 mod clock;
+mod keys;
 mod loader;
 mod midi;
 mod settings_window;

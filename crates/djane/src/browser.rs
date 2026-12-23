@@ -144,6 +144,8 @@ pub struct Browser {
     /// Whether `results` needs working out again: the library, the query,
     /// or what is known about the tracks has changed.
     results_stale: bool,
+    /// Put the cursor into the search field, at the end, in the next frame.
+    focus_search: bool,
     /// Set when the library has been replaced, until the app has taken note.
     library_changed: bool,
     /// Which row of `results` the keyboard is on.
@@ -195,6 +197,7 @@ impl Browser {
             query: String::new(),
             results: Vec::new(),
             results_stale: true,
+            focus_search: false,
             library_changed: false,
             selected: 0,
             scroll_to_selected: false,
@@ -318,6 +321,15 @@ impl Browser {
         self.update_settings(|settings| settings.music_folder = Some(folder.clone()));
         self.set_library(Library::default());
         self.start_scan(folder, ctx);
+    }
+
+    /// Text was typed while the cursor was in no field: it is a search.
+    pub fn type_ahead(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.focus_search = true;
+        self.selected = 0;
+        self.scroll_to_selected = true;
+        self.results_stale = true;
     }
 
     /// The folder the library is built from.
@@ -505,6 +517,14 @@ impl Browser {
         let find = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
         if ui.input_mut(|i| i.consume_shortcut(&find)) {
             response.request_focus();
+        }
+        // Text typed elsewhere has been added to the query: carry on here.
+        if std::mem::take(&mut self.focus_search) {
+            response.request_focus();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+            let end = egui::text::CCursor::new(self.query.chars().count());
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), response.id);
         }
         if response.changed() {
             self.selected = 0;
@@ -1103,6 +1123,27 @@ mod tests {
         assert_eq!(names(&b, 1), ["Beyoncé – Déjà Vu"]);
         assert_eq!(names(&b, 0).len(), 1);
         assert_eq!(playlist::read(&paths.playlist("b")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn text_typed_outside_any_field_becomes_a_search() {
+        let (mut b, ctx, _paths) = browser("type-ahead");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        assert_eq!(b.results.len(), 3);
+
+        // The app hands over what was typed with the cursor in no field.
+        b.type_ahead("bl");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        assert_eq!(b.query, "bl");
+        assert_eq!(b.results.len(), 1, "the list is narrowed at once");
+
+        // The cursor is now in the field, after what was typed: the rest
+        // of the word goes straight in, at the end.
+        frame(&ctx, &mut b, Modifiers::NONE, vec![egui::Event::Text("ue mon".into())]);
+        assert_eq!(b.query, "blue mon");
+        assert_eq!(b.results.len(), 1);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(names(&b, 0), ["New Order – Blue Monday"]);
     }
 
     #[test]

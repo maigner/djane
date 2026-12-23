@@ -1162,6 +1162,8 @@ dependencies = [
  "image",
  "libc",
  "rfd",
+ "serde",
+ "toml",
 ]
 
 [[package]]

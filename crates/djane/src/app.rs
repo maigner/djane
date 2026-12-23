@@ -20,6 +20,7 @@ use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, ve
 use crate::analysis::{Analyser, Status};
 use crate::audio::Audio;
 use crate::clock::ClockUi;
+use crate::keys::{self, KeyMap};
 use crate::browser::{AuditionView, Browser, DragItem, Reference, Request, TrackFacts, View};
 use crate::loader::{self, LoadResult, Loaded, Purpose};
 use crate::midi::{Midi, bipolar};
@@ -205,6 +206,11 @@ pub struct App {
     /// The key-lock quality this run was started with.
     running_quality: String,
     settings_window: SettingsWindow,
+    /// The keyboard shortcuts, the same as shown in the settings window,
+    /// and what is wrong with their file, if anything.
+    keys: KeyMap,
+    keys_listing: Vec<(String, String)>,
+    keys_problem: Option<String>,
     /// When the settings were last looked over for something to save.
     remembered_at: Instant,
     loads_tx: Sender<LoadResult>,
@@ -225,6 +231,10 @@ impl App {
         let analyser = Analyser::new(store, move || wake.request_repaint());
 
         let midi_mapping_file = options.paths.midi_mapping_file();
+        let keys_file = options.paths.keys_file();
+        let (keys, keys_problem) = KeyMap::load(&keys_file);
+        // So that there is a file to edit, with the instructions in it.
+        keys.write_if_missing(&keys_file);
         let clock_settings_file = options.paths.clock_settings_file();
         let browser = Browser::new(options.paths, options.music_folder, ctx);
         let quality = match browser.settings().key_lock_quality.trim().to_lowercase().as_str() {
@@ -281,6 +291,9 @@ impl App {
                 open: cfg!(feature = "screenshot")
                     && std::env::var("DJANE_SHOT").is_ok_and(|show| show.contains("settings-window")),
             },
+            keys_listing: keys.listing(),
+            keys,
+            keys_problem,
             remembered_at: Instant::now(),
             loads_tx,
             loads_rx,
@@ -579,7 +592,7 @@ impl App {
             match event {
                 MidiEvent::Crossfader(position) => self.crossfader = position,
                 MidiEvent::Control { target, value } => self.midi_control(target, value),
-                MidiEvent::Press { target } => self.midi_press(target, ctx),
+                MidiEvent::Press { target } => self.press(target, ctx),
                 MidiEvent::Learned(_) => {}
             }
         }
@@ -624,8 +637,34 @@ impl App {
         }
     }
 
-    /// A button on the controller was pressed.
-    fn midi_press(&mut self, target: Target, ctx: &egui::Context) {
+    /// The keyboard: shortcuts, and typing to search.
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        for target in ctx.input_mut(|i| self.keys.take_pressed(i)) {
+            self.press(target, ctx);
+        }
+        // With the cursor in no field, what is typed is a search.
+        if ctx.memory(|m| m.focused().is_none()) {
+            let typed = ctx.input_mut(keys::take_typed);
+            if !typed.is_empty() {
+                self.browser.type_ahead(&typed);
+            }
+        }
+    }
+
+    /// A button was pressed: on a controller, or as a keyboard shortcut.
+    fn press(&mut self, target: Target, ctx: &egui::Context) {
+        let to = |position: f32| Some(position);
+        let fader = match target {
+            Target::CrossfaderA => to(0.0),
+            Target::CrossfaderCentre => to(0.5),
+            Target::CrossfaderB => to(1.0),
+            _ => None,
+        };
+        if let Some(position) = fader {
+            self.crossfader = position;
+            self.audio.send(Command::SetCrossfader(position));
+            return;
+        }
         let (id, control) = match target {
             Target::PadFade => return self.midi.pad_mode = PadMode::Fade,
             Target::PadScratchA => return self.midi.pad_mode = PadMode::Scratch(DeckId::A),
@@ -667,6 +706,11 @@ impl App {
                 if let Some(path) = self.browser.advance(id) {
                     self.load_to_deck(id, path, ctx);
                 }
+            }
+            DeckControl::One => {
+                // Where the ears are, as for the ONE button on the screen.
+                let position_s = self.heard_position_s(id);
+                self.apply_edit(index, GridEdit::One, position_s, playing);
             }
             _ => {
                 if let Some(band) = kill {
@@ -902,8 +946,8 @@ impl App {
             buffer_frames: self.audio.buffer_frames(),
             sample_rate: self.audio.stream().map(|s| s.sample_rate),
             running_quality: &self.running_quality,
-            keys: &[],
-            keys_error: None,
+            keys: &self.keys_listing,
+            keys_error: self.keys_problem.as_deref(),
         };
         for change in self.settings_window.show(ctx, &facts) {
             match change {
@@ -1360,6 +1404,7 @@ impl eframe::App for App {
         }
         #[cfg(feature = "screenshot")]
         crate::shot::step(ctx);
+        self.keyboard(ctx);
         self.trackpad(ctx);
         self.midi(ctx);
         self.clock.poll();

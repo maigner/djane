@@ -42,6 +42,11 @@ impl Paths {
         self.config_dir.join("settings.toml")
     }
 
+    /// Which key of the keyboard does what.
+    pub fn keys_file(&self) -> PathBuf {
+        self.config_dir.join("keys.toml")
+    }
+
     /// Where the MIDI clock goes and how it is set.
     pub fn clock_settings_file(&self) -> PathBuf {
         self.config_dir.join("clock.toml")
