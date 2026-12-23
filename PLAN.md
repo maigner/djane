@@ -17,7 +17,10 @@ Milestone 6 is done: scratching is confirmed by hand, a few nudge checks are
 still open. Milestone 7 (MIDI in) is built and tested against a pretend
 controller; its checks with the KP3 are open. Milestone 8 (MIDI clock) is built
 and tested against a pretend sampler; its checks with the sampler and a MIDI
-cable are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
+cable are open. Milestone 9 (live-ready) is built: settings, device-loss
+recovery, keys, the app bundle, and a Linux build that passes its tests; its
+checks at the hardware, and on a Linux machine with sound, are open. That is
+every milestone built. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
 that those checks settle before anything is built on them.
 
 ---
@@ -146,8 +149,10 @@ milestone 1 so that the app and the command-line tool share one device layer.
 
 Everything is permissively licensed. The key-lock library is the only C++
 dependency; it needs a C++ compiler and libclang at build time (both come with
-the Xcode command-line tools on macOS; on Linux, g++ or clang plus the
-`libclang-dev` package). Beat and key analysis are written in this project
+the Xcode command-line tools on macOS). On Debian or Ubuntu the whole build
+needs `pkg-config`, `libasound2-dev` (sound and MIDI), `libclang-dev` and a C++
+compiler (`build-essential`) next to Rust; nothing else, as tried in milestone
+9. File dialogs go through the desktop's portal service. Beat and key analysis are written in this project
 rather than bound from aubio or QM-DSP, which are GPL; the algorithms in section 7
 are a few hundred lines each. The EQ is a handful of standard filters and needs
 no library.
@@ -189,8 +194,9 @@ steady speed.
 
 **Key-lock details, as built**
 
-- KEY is a switch on each deck. Decks start with it on; `key_lock = false` in
-  `settings.toml` changes that (a settings screen comes with milestone 9).
+- KEY is a switch on each deck. Decks start with it on; the settings window
+  ("Settings…" in the top bar), or `key_lock = false` in `settings.toml`,
+  changes that.
 - The stretcher delays what passes through it by about 120 ms. Because the
   whole track is in memory, the deck feeds it from that far *ahead* of the
   playhead, so what comes out belongs to the playhead's position. What is
@@ -389,9 +395,32 @@ As built in milestone 2: `⌘F` (Ctrl+F on Linux) puts the cursor in the search
 field; up and down move through the results; `Enter` adds the selected result to
 playlist A and `Shift+Enter` to playlist B.
 
-Still to come, with the key map in milestone 9: typing anywhere to search, and
-keys for play/pause, cue, sync, key-lock and set ONE per deck, editable in the
-config file.
+As built in milestone 9:
+
+- **Typing anywhere searches.** Text typed while the cursor is in no field goes
+  to the search field, and the cursor with it.
+- **Shortcuts**, all with Ctrl so that plain typing stays free for searching.
+  Laid out for the left hand (deck A) and the right hand (deck B), on keys that
+  sit in the same place on English and German keyboards and do not edit text
+  in the search field on Linux:
+
+  | | Deck A | Deck B |
+  |---|---|---|
+  | play / pause | Ctrl+Q | Ctrl+U |
+  | CUE | Ctrl+W | Ctrl+I |
+  | SYNC | Ctrl+E | Ctrl+O |
+  | KEY | Ctrl+R | Ctrl+P |
+  | set the ONE | Ctrl+T | Ctrl+J |
+  | load next from playlist | Ctrl+G | Ctrl+L |
+
+  Crossfader to deck A, the middle, deck B: Ctrl+B, Ctrl+N, Ctrl+M.
+- They are kept in `keys.toml` in the settings folder, which the app writes if
+  it is missing, with the instructions for changing it and the list of
+  everything a key can do (the same things a button on a MIDI controller can be
+  mapped to, through the same code). Changes apply at the next start. Mistakes
+  in the file are named in the settings window; the lines that are right still
+  work. The settings window lists the keys in force.
+- A key held down acts once.
 
 ---
 
@@ -651,18 +680,24 @@ onto the deck's beats gently. So the ticks stay even whatever the timing of the
 reports: with the reports' times wrong by up to a millisecond either way, the
 gaps between ticks vary by under 0.05 ms.
 
-A thread at raised priority (`clock_out.rs`) sleeps until a millisecond before
-each tick and waits out the rest awake (by that reckoning about 5 % of one
-processor core at 126 BPM; not measured), then sends at once. A tick more than 250 ms overdue (the computer slept) is left out
-rather than sent in a burst.
+A thread with real-time scheduling on macOS, as audio threads have
+(`clock_out.rs`; on Linux it is an ordinary thread so far), sleeps until a
+millisecond before each tick and waits out the rest awake (by that reckoning
+about 5 % of one processor core at 126 BPM; not measured), then sends at once.
+A tick that is sent late keeps the time it was due, so that lateness never adds
+up. A tick more than 250 ms overdue (the computer slept) is left out rather
+than sent in a burst.
 
 **Timing, measured.** At 126 BPM a tick is due every 19.84 ms; the goal is gaps
 within 1 ms. `djane-cli clock-test` sends the clock out of a MIDI output and
 times it coming back in:
 
 - `clock-test --virtual` goes through a virtual port inside the computer. On
-  this Mac, 20 s at 126 BPM: gaps off by 0.03 ms typically and 0.26 ms at
-  worst, the tempo right to 4 parts per million.
+  this Mac, 20 s at 126 BPM: gaps off by 0.03 ms typically and 0.13 ms at
+  worst, the tempo exact; with all twelve processor threads kept busy by other
+  programs, 0.01 ms and 0.14 ms. (The first version, found out in milestone 9,
+  fell 5 ms behind the beat on a busy machine and jumped back in 10 ms steps;
+  see the checklist there.)
 - `clock-test --out M4` needs a MIDI cable from the M4's MIDI OUT to its MIDI
   IN and measures the interface as well. **VERIFY**: not run yet. USB MIDI
   moves data once a millisecond at the least, so expect more than through the
@@ -697,6 +732,68 @@ trying the clock without hardware.
   library index, under `~/Library/Application Support/djane` on macOS
   (`~/.config`, `~/.local/share` and `~/.cache` on Linux). `--data-dir` puts
   them all in a folder of your choice.
+
+### Settings, and what is remembered
+
+As built in milestone 9. The settings folder holds `settings.toml`, `midi.toml`
+(section 5), `clock.toml` (section 9) and `keys.toml` (section 5).
+
+`settings.toml` is written by the app and can be edited by hand; values out of
+range are brought into range, and a file that cannot be read at all is reported
+and left alone:
+
+```toml
+music_folder = "/Users/you/Music"
+key_lock = true                # decks start with KEY on
+key_lock_quality = "high"      # or "light"
+output_device = "M4"           # left out: the system's default output
+routing = "master+cue"         # or "decks", "stereo"
+buffer_frames = 256            # 64, 128, 256, 512 or 1024
+headroom_db = 0.0
+cue_mix = 0.0
+crossfader_curve = "blend"     # or "cut"
+```
+
+- Remembered from one run to the next without asking: the output device and
+  routing chosen in the top bar, the headroom, the cue/master mix and the
+  crossfader's curve. (Not the crossfader's position, the levels, EQs or pitch:
+  those start neutral.) They are saved a second after a change, and on closing.
+- The settings window ("Settings…" in the top bar) has the rest: the music
+  folder, whether decks start with KEY on, the key-lock quality (from the next
+  start), the buffer size (at once, with a moment's interruption), the list of
+  keys, and a button that shows the settings folder.
+- A device or music folder given on the command line (`--device`, `--library`)
+  is for that run only and is not written to the settings.
+
+### When the audio device goes away
+
+As built in milestone 9.
+
+- An output device **chosen by name** (the M4) is waited for. If it is not there
+  when the app starts, or is unplugged while playing, the top bar says
+  `No sound: waiting for "M4"`, the app looks for it once a second, and opens
+  it again when it is back. The decks do not run on without it: they carry on
+  from where they were. Nothing is sent to another device meanwhile; to play on
+  another one, choose it under Output.
+- **"System default"** in the output chooser follows whatever the system's
+  output is, also when that changes. That is for trying things at home, not for
+  playing out: when an interface that was the system's default is unplugged,
+  the sound moves to the laptop's speakers.
+- A stream that stops asking for audio for 1.5 s without the system saying why
+  is treated as gone, too.
+- On closing, the app saves its settings, stops a sampler it started, and
+  leaves the process at once. (Without that, macOS's window system now and
+  then raised an error while the window was being taken down, which ended the
+  app as a crash: 2 of 9 closes before, 0 of 20 after.)
+
+### The app bundle (macOS)
+
+`scripts/bundle-macos.sh` builds the release version and puts it into
+`target/bundle/djane.app`, with an icon and signed for this Mac only;
+`scripts/bundle-macos.sh --install` also copies it to `/Applications`. The
+bundle is 19 MB and needs nothing but what macOS brings along. Started from
+Finder or the Dock it uses the settings folder above. The icon is drawn by
+`scripts/make-icon.py` (Python's standard library only).
 
 ### Screen layout
 
@@ -735,7 +832,7 @@ Each milestone ends with something that can be run and checked.
 | 6 | **Scratch by mouse/touchpad** — held/motor model, drag on waveform, nudge by scroll | Dragging is glitch-free forward and backward, with KEY on and off; release resumes cleanly |
 | 7 | **MIDI in** — all input ports, hot-plug, MIDI-learn, KP3 preset, the pad modes | Crossfade and scratch from the KP3; unplugging it mid-play changes nothing audible |
 | 8 | **MIDI clock** — clock thread, Start on ONE, followed deck, offset, `clock-test` | Sampler follows tempo changes and stays on the bar for 10 min; measured jitter under 1 ms |
-| 9 | **Live-ready** — device-loss recovery, settings screen, key map, `.app` bundle, Linux build | A full rehearsal set without touching the terminal; `cargo build` passes on Linux and the 4-channel output works there |
+| 9 | **Live-ready** — remembered settings, settings window, device-loss recovery, key map, `.app` bundle, Linux build | A full rehearsal set without touching the terminal; `cargo build` passes on Linux and the 4-channel output works there |
 
 Milestones 0–2 give a usable player; 3–5 add the beat and tempo features; 6–8 add
 performance controls. Milestone 0 should happen with the M4, the mixer and the
@@ -1121,6 +1218,85 @@ follow external clock):
 - [ ] `cargo run -p djane-cli -- clock-test --out M4` with a MIDI cable from
       the M4's MIDI OUT to its MIDI IN (sampler unplugged): gaps within 1 ms?
 
+### Milestone 9 checklist
+
+Built and checked on this Mac:
+
+- [x] Settings are remembered: started from a prepared `settings.toml` and no
+      command-line options, the app opens the named device (the silent
+      Soundflower device, not the system's default), with the routing, buffer
+      size, headroom, cue mix, curve and key-lock quality from the file
+      (picture). Values out of range are brought into range; a music folder or
+      device given on the command line is not written to the file (tests, and
+      the file compared after runs).
+- [x] The settings window fits the window and shows what is in force (picture).
+- [x] A remembered device that does not exist: `No sound: waiting for "…"`, the
+      app runs, and the remembered name is kept (picture, file).
+- [x] The device goes away while a deck plays, and comes back: tried for real
+      with a temporary audio device (an "aggregate device" on top of
+      Soundflower, made and removed by a small program) that was removed for 4 s.
+      The app reported it gone at once, was running on it again within a second
+      of its return, and the deck carried on from where it had stopped: the
+      playhead stood at 0:06.2 about twelve seconds after play was pressed, so
+      it had not run on while the device was away. The system's default output
+      (the M4) was not touched by this: checked before and after.
+- [x] The watchdog for a stream that goes quiet: a test with simulated time.
+- [x] The crash on closing: 2 of 9 closes ended in a crash report before
+      (17 reports had collected since 21 December, one of them after a
+      56-minute session, which will have been yours), 0 of 20 after the app was
+      made to leave at once.
+- [x] Keys: 7 tests (the keys file with its mistakes, matching key events, a
+      held key acting once, typing collected) and one of typing into the search
+      with the cursor ending up after the text. `keys.toml` is written with its
+      instructions on first start. "Set the ONE" tried through the app from the
+      pretend controller: the grid's ONE moved to the beat at the playhead.
+- [x] The bundle: `scripts/bundle-macos.sh` builds `djane.app` (19 MB, only
+      system libraries, valid `Info.plist`, signed ad hoc); started the way
+      Finder starts it, on the silent device with a test settings folder, it
+      runs (6 % of a processor core when idle, 220 MB with one track loaded).
+- [x] Linux (Debian 12 in a virtual machine, Rust 1.93.1): the workspace
+      builds, 260 tests pass, clippy is clean; a build with only `pkg-config`,
+      `libasound2-dev` and `libclang-dev` added to a Rust installation passes
+      too. The app starts under a virtual display with software drawing: the
+      window draws as on the Mac, a track loads and gets the same tempo and key
+      (125.00 BPM, 8A), and the missing sound and MIDI are reported, not fatal
+      (picture). Two faults found this way are fixed: sidecar numbers changing
+      in their last digit when read back, and two tests that assumed more than
+      a container gives.
+- [x] The MIDI clock on a busy machine (found while the Linux build kept this
+      Mac busy): the ticks fell some 5 ms behind the beat and jumped back in
+      steps of 10 ms. Fixed (section 9), with a test of the arithmetic, and
+      measured again: 0.14 ms at worst with every processor thread busy.
+- [x] 260 tests pass on the Mac; clippy is clean.
+
+Not checked:
+
+- Real key presses (the tests feed key events to the window's code; nothing
+  pressed keys on the keyboard).
+- The bundle started by double-click with your own settings and the M4.
+- On Linux: sound (ALSA, the M4's four outputs), MIDI, a real screen and
+  graphics card, the trackpad. Two-finger scratching needs the system to say
+  when fingers touch and lift; where it does not, two fingers nudge and do not
+  scratch. The clock's thread has no raised priority there yet.
+
+Open, for you:
+
+- [ ] Choose the M4 under Output once; quit and start again: it is back on the
+      M4 with the routing and mixer settings as you left them.
+- [ ] Pull the M4's USB cable while a deck plays: `No sound: waiting for "M4"`.
+      Plug it in: sound within a second or two, the deck carrying on. (The
+      clock's and the KP3's MIDI go through the M4 too, and should return with
+      it.)
+- [ ] The keys: Ctrl+Q / Ctrl+U play, and so on (table in section 5); typing a
+      track's name anywhere finds it. Are the keys the right ones for your
+      hands? They are in `keys.toml` ("Show folder" in the settings window).
+- [ ] `scripts/bundle-macos.sh --install`, then start djane from Launchpad or
+      the Dock and play a rehearsal set without the terminal.
+- [ ] Closing the app no longer brings up a crash report.
+- [ ] On a Linux machine, if you want one as a spare: `sudo apt install
+      pkg-config libasound2-dev libclang-dev build-essential`, `cargo run
+      --release -p djane`, and the M4's four outputs with "Master 1/2 + cue 3/4".
+
 ### Testing
 
 - Engine: rendered offline in unit tests — unity-speed playback with flat EQ is
@@ -1154,7 +1330,7 @@ follow external clock):
 | The stretch wrapper crate is young (0.1.x) and needs libclang to build | It exposes what is needed; the C++ library is header-only, so a thin binding of our own is the fallback |
 | Beat detection is wrong on live drummers, rubato, sparse intros | Grid tools are first-class, edits are protected in the sidecar, confidence is shown so doubtful tracks are visible before a set |
 | Automatic ONE is wrong | Treated as a guess; one key press fixes it permanently |
-| MIDI clock jitter | Measured, with OS-scheduled sending as the fallback |
+| MIDI clock jitter | Measured through a virtual port: 0.14 ms at worst, also on a busy machine. Through the M4 still to be measured, with OS-scheduled sending as the fallback |
 | Scratch feels coarse over 7-bit MIDI | Damped follower; pad-width setting trades range for resolution |
 | Background analysis steals CPU during a set | Low priority, capped threads, "pause analysis" switch |
 | Memory with long tracks (a 60-min mix is about 1.2 GB decoded) | Store such tracks as 16-bit, or refuse scratch beyond a length limit and stream instead |
