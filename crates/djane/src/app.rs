@@ -19,6 +19,7 @@ use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, ve
 
 use crate::analysis::{Analyser, Status};
 use crate::audio::Audio;
+use crate::clock::ClockUi;
 use crate::browser::{AuditionView, Browser, DragItem, Reference, Request, TrackFacts, View};
 use crate::loader::{self, LoadResult, Loaded, Purpose};
 use crate::midi::{Midi, bipolar};
@@ -191,6 +192,8 @@ pub struct App {
     gesture: ScrollGesture,
     /// MIDI controllers.
     midi: Midi,
+    /// The MIDI clock for a sampler.
+    clock: ClockUi,
     crossfader: f32,
     curve: Curve,
     cue_mix: f32,
@@ -213,6 +216,7 @@ impl App {
         let analyser = Analyser::new(store, move || wake.request_repaint());
 
         let midi_mapping_file = options.paths.midi_mapping_file();
+        let clock_settings_file = options.paths.clock_settings_file();
         let browser = Browser::new(options.paths, options.music_folder, ctx);
         let quality = match browser.settings().key_lock_quality.trim().to_lowercase().as_str() {
             "light" => KeyLockQuality::Light,
@@ -229,6 +233,8 @@ impl App {
             move || wake.request_repaint(),
         );
 
+        let clock = ClockUi::new(audio.shared().clone(), clock_settings_file);
+
         let (loads_tx, loads_rx) = channel();
         let mut app = App {
             audio,
@@ -242,6 +248,7 @@ impl App {
             scroll: ScrollWatch::default(),
             gesture: ScrollGesture::default(),
             midi,
+            clock,
             crossfader: 0.5,
             curve: Curve::Blend,
             cue_mix: 0.0,
@@ -595,6 +602,8 @@ impl App {
             Target::PadScratchA => return self.midi.pad_mode = PadMode::Scratch(DeckId::A),
             Target::PadScratchB => return self.midi.pad_mode = PadMode::Scratch(DeckId::B),
             Target::PadNext => return self.midi.pad_mode = self.midi.pad_mode.next(),
+            Target::ClockStart => return self.clock.start(),
+            Target::ClockStop => return self.clock.stop(),
             Target::Deck(id, control) => (id, control),
             _ => return,
         };
@@ -1222,7 +1231,11 @@ impl App {
                 ui.label(RichText::new("CLIP").strong().color(lamp));
             });
 
-            self.midi.strip(ui);
+            ui.horizontal(|ui| {
+                self.midi.strip(ui);
+                ui.separator();
+                self.clock.strip(ui);
+            });
         });
     }
 }
@@ -1236,6 +1249,7 @@ impl eframe::App for App {
         crate::shot::step(ctx);
         self.trackpad(ctx);
         self.midi(ctx);
+        self.clock.poll();
         self.handle_dropped_files(ctx);
         self.browser.poll();
         if self.analyser.poll() {
@@ -1304,6 +1318,7 @@ impl eframe::App for App {
         });
 
         self.midi.window(ui.ctx());
+        self.clock.window(ui.ctx());
 
         // Keep playheads and meters moving.
         let shared = self.audio.shared();

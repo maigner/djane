@@ -96,6 +96,9 @@ pub enum Target {
     Crossfader,
     CueMix,
     Headroom,
+    /// Start the sampler on the next ONE, and stop it.
+    ClockStart,
+    ClockStop,
     /// The touch pad: its two axes, and whether a finger is on it.
     PadX,
     PadY,
@@ -109,7 +112,7 @@ pub enum Target {
     Deck(DeckId, DeckControl),
 }
 
-const PLAIN_TARGETS: [(Target, &str, &str); 10] = [
+const PLAIN_TARGETS: [(Target, &str, &str); 12] = [
     (Target::PadX, "pad.x", "Pad: left–right"),
     (Target::PadY, "pad.y", "Pad: up–down"),
     (Target::PadTouch, "pad.touch", "Pad: touched"),
@@ -120,6 +123,8 @@ const PLAIN_TARGETS: [(Target, &str, &str); 10] = [
     (Target::Crossfader, "crossfader", "Crossfader"),
     (Target::CueMix, "cue_mix", "Headphones: cue / master"),
     (Target::Headroom, "headroom", "Headroom"),
+    (Target::ClockStart, "clock.start", "Clock: start sampler on ONE"),
+    (Target::ClockStop, "clock.stop", "Clock: stop sampler"),
 ];
 
 impl Target {
@@ -163,6 +168,7 @@ impl Target {
     pub fn is_button(&self) -> bool {
         match self {
             Target::PadFade | Target::PadScratchA | Target::PadScratchB | Target::PadNext => true,
+            Target::ClockStart | Target::ClockStop => true,
             Target::Deck(_, control) => !matches!(
                 control,
                 DeckControl::Pitch
@@ -316,7 +322,7 @@ mod tests {
     #[test]
     fn every_target_has_its_own_name_and_label() {
         let all = Target::all();
-        assert_eq!(all.len(), 10 + 2 * 14);
+        assert_eq!(all.len(), 12 + 2 * 14);
         for target in &all {
             assert_eq!(Target::from_key(&target.key()), Some(*target), "{}", target.key());
             assert!(!target.label().contains('?') && !target.key().contains('?'));

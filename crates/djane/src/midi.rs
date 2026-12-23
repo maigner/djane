@@ -156,9 +156,9 @@ impl Midi {
         self.received_at.is_some_and(|at| at.elapsed() < LAMP_HOLD)
     }
 
-    /// The controller's line in the mixer strip.
+    /// The controller's part of the mixer strip.
     pub fn strip(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        {
             let lamp = if self.lamp_lit() { LAMP_LIT } else { ui.visuals().weak_text_color() };
             let (dot, response) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.0, lamp);
@@ -203,7 +203,7 @@ impl Midi {
             if ui.selectable_label(self.window_open, "Mapping…").clicked() {
                 self.window_open = !self.window_open;
             }
-        });
+        }
     }
 
     /// The mapping window, if it is open.
@@ -213,7 +213,10 @@ impl Midi {
             .open(&mut open)
             .default_width(430.0)
             // Over the library, so that the decks and the mixer stay in view.
-            .default_pos([540.0, 396.0])
+            .default_pos([400.0, 400.0])
+            // Without this the window is taken to be taller than it is
+            // and pushed up over the mixer strip.
+            .default_height(300.0)
             .resizable(false)
             .show(ctx, |ui| self.window_contents(ui));
         self.window_open = open;

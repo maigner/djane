@@ -4,6 +4,7 @@ mod analysis;
 mod app;
 mod audio;
 mod browser;
+mod clock;
 mod loader;
 mod midi;
 #[cfg(feature = "screenshot")]

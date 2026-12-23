@@ -42,6 +42,11 @@ impl Paths {
         self.config_dir.join("settings.toml")
     }
 
+    /// Where the MIDI clock goes and how it is set.
+    pub fn clock_settings_file(&self) -> PathBuf {
+        self.config_dir.join("clock.toml")
+    }
+
     /// Which control of a MIDI controller does what.
     pub fn midi_mapping_file(&self) -> PathBuf {
         self.config_dir.join("midi.toml")

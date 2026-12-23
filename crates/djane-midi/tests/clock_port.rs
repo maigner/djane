@@ -152,7 +152,7 @@ fn the_sampler_gets_even_ticks_and_start_on_the_one() {
 
     clock.set_ports(vec![name.clone()]);
     assert!(clock.refresh_ports());
-    assert_eq!(clock.open_ports(), [name.clone()]);
+    assert_eq!(clock.open_ports(), std::slice::from_ref(&name));
     assert!(clock.error.is_none(), "{:?}", clock.error);
 
     // Three seconds of ticks.
@@ -236,7 +236,7 @@ fn outputs_are_opened_when_they_turn_up_and_closed_when_they_go() {
         clock.open_ports().is_empty()
     });
     assert!(clock.error.is_none(), "{:?}", clock.error);
-    assert_eq!(clock.wanted_ports(), [name.clone()], "still chosen, for when it comes back");
+    assert_eq!(clock.wanted_ports(), std::slice::from_ref(&name), "still chosen, for when it comes back");
 
     // No longer chosen while open: closed too.
     let Some((_port, received)) = sampler(&name) else {

@@ -15,7 +15,9 @@ confirmed by hand. Milestone 3 is done and confirmed by hand, except for the key
 check, which is put off. Milestones 4 and 5 are done and confirmed by hand.
 Milestone 6 is done: scratching is confirmed by hand, a few nudge checks are
 still open. Milestone 7 (MIDI in) is built and tested against a pretend
-controller; its checks with the KP3 are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
+controller; its checks with the KP3 are open. Milestone 8 (MIDI clock) is built
+and tested against a pretend sampler; its checks with the sampler and a MIDI
+cable are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
 that those checks settle before anything is built on them.
 
 ---
@@ -117,8 +119,8 @@ djane/
     djane-midi/           MIDI input, mapping + learn, the pad's modes; MIDI clock generator (milestone 8)
     djane-library/        folder scan, tag reading, search index, playlists, settings
     djane/                the app: egui UI, config, wiring  (binary)
-    djane-cli/            `devices`, `tone`, `play`, `mix`, `midi-monitor`, `analyze`, `sidecars`,
-                          `clock-test`  (binary)
+    djane-cli/            `devices`, `tone`, `play`, `mix`, `midi-monitor`, `analyze`,
+                          `clock-test`; not built: `sidecars`  (binary)
 ```
 
 The engine and analysis crates have no UI or device dependencies, so they are
@@ -594,31 +596,83 @@ back up.
 
 ## 9. MIDI clock
 
-The clock does not listen to the audio. It is computed from the master deck's beat
-grid and its current speed, which is exact and has no detection lag.
+As built in milestone 8.
 
-- 24 ticks per beat, plus Start / Stop / Continue.
-- **Master deck**: chosen by button, or automatic (the deck the crossfader favours).
-  Changing master glides the tempo instead of jumping.
-- **Start on the ONE**: "Start sampler" arms and sends Start exactly at the next
-  bar line, so the sampler's bar matches the track's. "Re-sync" does Stop + Start
-  on the next ONE.
-- **During scratch or pause** the clock keeps running at the last steady tempo, so
-  the sampler does not stutter. (Option: stop the clock when the master stops.)
-- **Offset** in milliseconds, positive or negative, to line up the sampler with
-  what comes out of the speakers. The audio output latency reported by the device
-  is compensated automatically; the offset covers the rest.
-- The clock can be sent to more than one MIDI port at once (M4 MIDI OUT for the
-  sampler, KP3 by USB if that works).
+The clock does not listen to the audio. It is computed from the followed deck's
+beat grid and its current speed, which is exact and has no detection lag.
 
-**Timing.** At 126 BPM a tick is due every 19.8 ms; the goal is jitter under 1 ms.
-The audio callback publishes "beat position at time T, beats per second" on every
-buffer; a dedicated high-priority thread extrapolates from that and sends each
-tick at its due time. `djane-cli clock-test` measures jitter by looping MIDI out
-back to MIDI in (one cable from the M4's MIDI OUT to its MIDI IN). If `midir`'s
-immediate send is not tight enough, the fallback is scheduled sending with
-timestamps (CoreMIDI on macOS, ALSA sequencer queue on Linux), which hands timing
-to the OS.
+- 24 ticks per beat, plus Start and Stop. (Continue is not used.)
+- **Where it goes**: "Clock…" in the mixer strip lists the MIDI outputs; the
+  clock goes to the ones ticked, any number of them. None is ticked to begin
+  with, so nothing is sent until you choose. A chosen output that is not there
+  is opened when it turns up, and closed when it goes.
+- **The followed deck** ("Follow" in the same window): Auto, deck A or deck B.
+  Auto is the playing deck the crossfader favours; with one deck playing, that
+  one; dead centre stays with the deck being followed. A deck counts only while
+  it plays under its motor and has a beat grid. When another deck becomes the
+  one followed, the tempo glides to its tempo (time constant 0.15 s) instead of
+  jumping.
+- **With no deck to follow** (paused, in a hand, no grid) the clock carries on
+  at the tempo it had, so the sampler does not stutter. Before any deck has
+  played, there is no clock. (Not built: an option to stop the clock when the
+  deck stops.)
+- **Start on ONE**: arms, and sends Start one tick before the followed deck's
+  next ONE, so that the sampler's first step falls on it. If the sampler is
+  already running it is stopped first, so the same button puts a sampler that
+  has drifted off the bar back onto it. **Stop** sends Stop. Both can be mapped
+  to a controller (`clock.start`, `clock.stop`). Closing the app while the
+  sampler runs sends Stop.
+- **Staying on the beat**: the ticks are steered onto the deck's beats (time
+  constant 0.5 s). While the sampler is stopped, the clock is simply put where
+  the beat is. While it runs, no tick is ever added or left out, because the
+  sampler counts them: after a jump of the deck (a seek, a new track) the clock
+  runs up to 3 % fast or slow until its ticks are on the nearest beat again,
+  which takes up to 8 s for half a beat at 126 BPM. The bar is then wherever it
+  falls: press "Start on ONE" again to put it right.
+- **Offset** in milliseconds ("Clock…"), positive for a later sampler. The
+  output delay the audio device reports is allowed for already: the engine's
+  beat reports carry the moment they are heard. The offset is for the rest
+  (the sampler's own reaction, the interface's MIDI delay), set by ear.
+- Settings are kept in `clock.toml` in the settings folder:
+
+  ```toml
+  ports = ["M4"]
+  offset_ms = 0.0
+  master = "auto"     # or "a", "b"
+  ```
+
+**How it works.** After every buffer the audio callback puts up a report: each
+deck's position in beats from a ONE, its beats per second, whether it plays
+steadily, the crossfader, and the time that buffer's end will be heard
+(`Shared::beats`, read without locks). The clock (`djane-midi/src/clock.rs`, plain
+arithmetic, tested against simulated time) is an oscillator of its own: its
+tempo is the followed deck's, taken over exactly, and its ticks are steered
+onto the deck's beats gently. So the ticks stay even whatever the timing of the
+reports: with the reports' times wrong by up to a millisecond either way, the
+gaps between ticks vary by under 0.05 ms.
+
+A thread at raised priority (`clock_out.rs`) sleeps until a millisecond before
+each tick and waits out the rest awake (by that reckoning about 5 % of one
+processor core at 126 BPM; not measured), then sends at once. A tick more than 250 ms overdue (the computer slept) is left out
+rather than sent in a burst.
+
+**Timing, measured.** At 126 BPM a tick is due every 19.84 ms; the goal is gaps
+within 1 ms. `djane-cli clock-test` sends the clock out of a MIDI output and
+times it coming back in:
+
+- `clock-test --virtual` goes through a virtual port inside the computer. On
+  this Mac, 20 s at 126 BPM: gaps off by 0.03 ms typically and 0.26 ms at
+  worst, the tempo right to 4 parts per million.
+- `clock-test --out M4` needs a MIDI cable from the M4's MIDI OUT to its MIDI
+  IN and measures the interface as well. **VERIFY**: not run yet. USB MIDI
+  moves data once a millisecond at the least, so expect more than through the
+  virtual port. If it is not good enough, the next thing to try is handing the
+  system each tick ahead of time with the moment to send it (CoreMIDI
+  timestamps; ALSA's queue on Linux).
+
+`cargo run -p djane-midi --example pretend_sampler` is a pretend sampler (a
+virtual MIDI port that prints the tempo it gets, and Start and Stop), for
+trying the clock without hardware.
 
 ---
 
@@ -654,8 +708,10 @@ to the OS.
 │ ▶ CUE SYNC KEY ONE ◀grid▶  lvl ━●━  pitch ━●━ │ ▶ CUE SYNC KEY ONE lvl ━●━ pitch ━●━  │
 │ EQ   low ━●━   mid ━●━   high ━●━             │ EQ  low ━●━  mid ━●━  high ━●━        │
 ├───────────────────────────────────────────────┴───────────────────────────────────────┤
-│   A ━━━━━━━━●━━━━━━━━ B   curve: blend|cut   cue mix ━●━   clock: 127.4  ● master A   │
+│   A ━━━━━━━━●━━━━━━━━ B   curve: blend|cut   headroom ━●━                             │
+│   headphones: cue ━●━ master      master meters                                       │
 │   ● MIDI: M4   Pad: crossfade | scratch A | scratch B   Mapping…                      │
+│   Clock 126.0 BPM deck A   Start on ONE | Stop   Clock…                               │
 ├──────────── PLAYLIST A ───────┬───────────── LIBRARY ─────────┬──────── PLAYLIST B ───┤
 │ 1 Track …        8A  126.0    │ search: ______________        │ 1 Track …  11B 128.0  │
 │ 2 Track …        7A  124.5    │ Artist – Title     8B  125.0  │ 2 Track …   analysing │
@@ -678,7 +734,7 @@ Each milestone ends with something that can be run and checked.
 | 5 | **Key-lock** — stretcher path, look-ahead feeding, path switching, KEY switch and default setting | At +6 % a test tone keeps its frequency; a click track through the stretcher stays within 1 ms of its grid over 5 min; toggling KEY while playing makes no click; both decks stretching fit in the 256-frame budget with margin |
 | 6 | **Scratch by mouse/touchpad** — held/motor model, drag on waveform, nudge by scroll | Dragging is glitch-free forward and backward, with KEY on and off; release resumes cleanly |
 | 7 | **MIDI in** — all input ports, hot-plug, MIDI-learn, KP3 preset, the pad modes | Crossfade and scratch from the KP3; unplugging it mid-play changes nothing audible |
-| 8 | **MIDI clock** — clock thread, Start on ONE, master selection, offset, `clock-test` | Sampler follows tempo changes and stays on the bar for 10 min; measured jitter under 1 ms |
+| 8 | **MIDI clock** — clock thread, Start on ONE, followed deck, offset, `clock-test` | Sampler follows tempo changes and stays on the bar for 10 min; measured jitter under 1 ms |
 | 9 | **Live-ready** — device-loss recovery, settings screen, key map, `.app` bundle, Linux build | A full rehearsal set without touching the terminal; `cargo build` passes on Linux and the 4-channel output works there |
 
 Milestones 0–2 give a usable player; 3–5 add the beat and tempo features; 6–8 add
@@ -1014,6 +1070,57 @@ Open, needs the KP3 (KP3 MIDI OUT into the M4's MIDI IN):
 - [ ] Pull the KP3's MIDI cable (or the M4's USB) while playing: the music
       carries on; plug it back in and the pad works again within a second.
 
+### Milestone 8 checklist
+
+Built and checked on this Mac, without a sampler:
+
+- [x] The engine reports its decks' beats with the time they are heard; tested
+      with an engine rendering offline.
+- [x] The clock's arithmetic, against simulated time (12 tests): ticks 24 to
+      the beat and on the beat to a microsecond; the offset; a tempo change
+      followed with the ticks within 1 ms of the beat throughout; reports with
+      wrong times; a paused or scratched deck; Start one tick before the ONE;
+      Start waiting for a deck to play; a jump of the deck glided out with no
+      tick lost while the sampler runs, taken at once while it is stopped; the
+      followed deck and the glide between two; no burst after a stall.
+- [x] End to end with a virtual MIDI port as the sampler and an engine playing
+      in real time: 3 s of ticks at 126 BPM with the mean gap right to 0.2 %
+      and every tick within 3 ms of the beat's 24ths (measured: worst gap off by
+      0.6 ms under a test run's load); the first tick after Start within 3 ms of
+      the deck's ONE (measured: 0.08 ms); Stop; Stop when the clock is shut down
+      while running; an output chosen before it exists is opened when it turns
+      up, closed when it goes or is no longer chosen.
+- [x] `clock-test --virtual`, 20 s at 126 BPM, run twice: gaps off by 0.03 ms
+      typically, 0.23 and 0.26 ms at worst; all within 1 ms.
+- [x] Through the app with the pretend sampler and the pretend controller
+      (silent Soundflower device, test data): the sampler gets 133.47 BPM while
+      deck A (133.48) plays, Start after "Start on ONE", 144.15 BPM after the
+      pitch goes to +8 %, Stop after "Stop", and Stop when the app's window is
+      closed while it runs. The strip shows tempo, deck and state; the clock
+      window lists the outputs, with a chosen one that is missing marked.
+- [x] The two windows (Mapping, Clock) open below the mixer strip.
+- [x] 250 tests pass in the workspace; clippy is clean.
+
+Not checked: whether Start lands on the ONE as heard. The tests check it
+against the time the engine says the ONE is heard; whether that is the moment
+it reaches the ears through the M4 is for the ears (and the offset).
+
+Open, needs the sampler (M4 MIDI OUT to the sampler's MIDI IN, sampler set to
+follow external clock):
+
+- [ ] "Clock…": tick the M4. The sampler shows the deck's tempo and follows
+      the pitch control.
+- [ ] "Start on ONE" with a deck playing: the sampler starts on the deck's
+      ONE. Set the offset until a sampler kick sits on the deck's kick.
+- [ ] It stays on the beat and on the bar for 10 minutes.
+- [ ] Pause the deck, or scratch it: the sampler carries on.
+- [ ] Crossfade to the other deck at another tempo (Follow: Auto): the sampler
+      glides to the new tempo.
+- [ ] Jump in the track while the sampler runs: it comes back onto the beat
+      within some seconds. Is that glide (3 %) right, or should it be faster?
+- [ ] `cargo run -p djane-cli -- clock-test --out M4` with a MIDI cable from
+      the M4's MIDI OUT to its MIDI IN (sampler unplugged): gaps within 1 ms?
+
 ### Testing
 
 - Engine: rendered offline in unit tests — unity-speed playback with flat EQ is
@@ -1028,8 +1135,9 @@ Open, needs the KP3 (KP3 MIDI OUT into the M4's MIDI IN):
 - MIDI in: the router and the pad are tested with hand-written messages; the
   listener with a virtual MIDI port, which goes through the system's MIDI
   service (those tests pass without doing anything where there is none).
-- MIDI clock: tick scheduling tested against a fake clock; real jitter measured by
-  loopback.
+- MIDI clock: the arithmetic is tested against simulated time, the thread with
+  a virtual MIDI port and an engine playing in real time; how evenly the ticks
+  arrive is measured by `clock-test`.
 - A 30-minute soak run (two decks, analysis running in the background) before
   each milestone from 1 onward is called done.
 
