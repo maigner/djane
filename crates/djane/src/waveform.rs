@@ -77,7 +77,7 @@ pub fn overview(
     let size = vec2(ui.available_width(), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
 
     let peaks = peaks?;
 
@@ -125,7 +125,7 @@ pub fn zoomed(
     let size = vec2(ui.available_width(), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
     let per_point = ZOOM_SPAN_S / rect.width().max(1.0) as f64;
     let zoomed = Zoomed { response, seconds_per_point: per_point };
     let Some(peaks) = peaks else {

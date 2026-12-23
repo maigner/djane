@@ -223,13 +223,7 @@ pub struct App {
 
 impl App {
     pub fn new(options: Options, ctx: &egui::Context) -> Self {
-        // Scroll bars get a strip of their own beside the lists. The
-        // library's usual kind floats over the right-hand end of the rows
-        // and widens under the pointer, which is where the rows' buttons
-        // are.
-        ctx.all_styles_mut(|style| {
-            style.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, ..egui::style::ScrollStyle::solid() };
-        });
+        crate::theme::apply(ctx);
 
         // Sidecars go next to the tracks; this folder is for tracks whose
         // own folder cannot be written to.
@@ -910,7 +904,7 @@ impl App {
             }
 
             ui.separator();
-            if ui.selectable_label(self.settings_window.open, "Settings…").clicked() {
+            if ui.add(egui::Button::new("Settings…").selected(self.settings_window.open)).clicked() {
                 self.settings_window.open = !self.settings_window.open;
             }
             ui.separator();
@@ -1053,8 +1047,10 @@ impl App {
         }
         let can_sync = self.can_sync();
 
-        let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+        let frame = crate::theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // What is switched on lights up in this deck's colour.
+            crate::theme::light_up_in(ui, colour);
 
             // Title line.
             ui.horizontal(|ui| {
@@ -1241,7 +1237,9 @@ impl App {
                 let deck = &mut self.decks[index];
                 ui.label("Level");
                 ui.spacing_mut().slider_width = (ui.available_width() * 0.5).max(80.0);
-                let slider = egui::Slider::new(&mut deck.level, 0.0..=1.0).show_value(false);
+                // Filled up to the handle, in the deck's colour.
+                let slider =
+                    egui::Slider::new(&mut deck.level, 0.0..=1.0).show_value(false).trailing_fill(true);
                 if reset_on_double_click(ui.add(slider), &mut deck.level, 1.0) {
                     let gain = level_gain(deck.level);
                     self.audio.send(Command::SetLevel { deck: id, gain });
@@ -1330,7 +1328,7 @@ impl App {
     }
 
     fn mixer(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        crate::theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("A").strong().color(DECK_COLOURS[0]));

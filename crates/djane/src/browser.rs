@@ -465,7 +465,7 @@ impl Browser {
     }
 
     fn library_panel(&mut self, ui: &mut egui::Ui, view: &View, requests: &mut Vec<Request>) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        crate::theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height(ui.available_height());
 
@@ -691,9 +691,11 @@ impl Browser {
         let colour = view.deck_colours[index];
         let mut edits: Vec<Edit> = Vec::new();
 
-        let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+        let frame = crate::theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height(ui.available_height());
+            // What is switched on lights up in the deck's colour.
+            crate::theme::light_up_in(ui, colour);
 
             ui.horizontal(|ui| {
                 let title = format!("Playlist {}", deck.letter());
@@ -710,10 +712,17 @@ impl Browser {
                     {
                         requests.push(Request::Load { deck, path });
                     }
-                    ui.checkbox(&mut self.playlists[index].auto_load, "Auto").on_hover_text(
-                        "When the deck's track has played to its end, load the next entry \
-                         (it does not start by itself)",
-                    );
+                    let auto = &mut self.playlists[index].auto_load;
+                    if ui
+                        .add(egui::Button::new("Auto").selected(*auto))
+                        .on_hover_text(
+                            "When the deck's track has played to its end, load the next entry \
+                             (it does not start by itself)",
+                        )
+                        .clicked()
+                    {
+                        *auto = !*auto;
+                    }
                 });
             });
             if let Some(message) = &self.playlists[index].error {

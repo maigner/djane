@@ -799,6 +799,26 @@ bundle is 19 MB and needs nothing but what macOS brings along. Started from
 Finder or the Dock it uses the settings folder above. The icon is drawn by
 `scripts/make-icon.py` (Python's standard library only).
 
+### Look
+
+One file, `crates/djane/src/theme.rs`, says how the app looks; the rest of the
+code only says what is shown.
+
+- Dark and flat: panels are soft-cornered cards on a darker background, without
+  outlines; buttons and sliders are rounded, a shade lighter under the pointer.
+- A button that is switched on lights up in its deck's colour (blue for A,
+  orange for B) with dark text; where no deck applies, in a quiet slate. The
+  level sliders are filled up to the handle in the deck's colour.
+- The system's typeface where there is one (San Francisco on macOS; Inter or
+  Noto Sans on Linux if installed), with the built-in fonts behind it for the
+  characters it lacks. A font file is tried out on the side first, so one that
+  cannot be used is passed over instead of stopping the app.
+- The layout is as before; the library shows ten rows where it showed twelve,
+  because controls have a little more air.
+
+Checked from pictures (decks, mixer, lists, the three windows); not on Linux,
+where only the fonts differ.
+
 ### Screen layout
 
 ```

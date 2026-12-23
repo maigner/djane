@@ -129,7 +129,7 @@ impl ClockUi {
                 ui.weak("running");
             }
         }
-        if ui.selectable_label(self.window_open, "Clock…").clicked() {
+        if ui.add(egui::Button::new("Clock…").selected(self.window_open)).clicked() {
             self.window_open = !self.window_open;
         }
     }
@@ -165,6 +165,7 @@ impl ClockUi {
             let present = self.out.available_ports().contains(&name);
             let mut chosen = self.settings.ports.contains(&name);
             let label = if present { name.clone() } else { format!("{name} (not connected)") };
+            crate::theme::outline_tick_boxes(ui);
             if ui.checkbox(&mut chosen, label).changed() {
                 if chosen {
                     self.settings.ports.push(name);

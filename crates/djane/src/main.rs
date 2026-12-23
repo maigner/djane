@@ -9,6 +9,7 @@ mod keys;
 mod loader;
 mod midi;
 mod settings_window;
+mod theme;
 #[cfg(feature = "screenshot")]
 mod shot;
 mod trackpad;

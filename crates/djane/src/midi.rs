@@ -207,7 +207,7 @@ impl Midi {
             }
 
             ui.separator();
-            if ui.selectable_label(self.window_open, "Mapping…").clicked() {
+            if ui.add(egui::Button::new("Mapping…").selected(self.window_open)).clicked() {
                 self.window_open = !self.window_open;
             }
         }

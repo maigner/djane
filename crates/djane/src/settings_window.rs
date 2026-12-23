@@ -82,6 +82,7 @@ fn contents(ui: &mut egui::Ui, facts: &Facts, changes: &mut Vec<Change>) {
     ui.separator();
     heading(ui, "Decks");
     let mut key_lock = settings.key_lock;
+    crate::theme::outline_tick_boxes(ui);
     if ui
         .checkbox(&mut key_lock, "Decks start with KEY (key-lock) on")
         .on_hover_text("Applies when the app is started; KEY on each deck switches it at any time")
