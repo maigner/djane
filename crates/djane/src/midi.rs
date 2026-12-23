@@ -1,5 +1,5 @@
 //! MIDI controllers in the window: which ports are listened to, what the
-//! pad does, and the mapping window with its "learn" buttons.
+//! pad does, and the mapping list with its "learn" buttons.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,7 +25,6 @@ pub struct Midi {
     pub pad_mode: PadMode,
     /// The thing waiting for a control to be moved, while learning.
     learning: Option<Target>,
-    window_open: bool,
     ports: Vec<String>,
     looked_at: Option<Instant>,
     /// A problem with the mapping file.
@@ -56,7 +55,6 @@ impl Midi {
             mapping,
             pad_mode: PadMode::Fade,
             learning: None,
-            window_open: false,
             ports: Vec::new(),
             looked_at: None,
             file_error,
@@ -67,7 +65,6 @@ impl Midi {
         // For pictures of the window in a particular state.
         #[cfg(feature = "screenshot")]
         if let Ok(show) = std::env::var("DJANE_SHOT") {
-            midi.window_open = show.contains("midi-window");
             if show.contains("midi-learn") {
                 midi.learn(Some(Target::Crossfader));
             }
@@ -156,36 +153,52 @@ impl Midi {
         self.received_at.is_some_and(|at| at.elapsed() < LAMP_HOLD)
     }
 
-    /// The controller's part of the mixer strip.
-    pub fn strip(&mut self, ui: &mut egui::Ui) {
-        {
-            let lamp = if self.lamp_lit() { LAMP_LIT } else { ui.visuals().weak_text_color() };
-            let (dot, response) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 4.0, lamp);
-            response.on_hover_text("Lights up when a controller sends");
-            // What is wrong goes into the hover text: the strip is short.
+    /// A small lamp that lights when a controller sends, for the top bar.
+    pub fn lamp(&self, ui: &mut egui::Ui) {
+        let lamp = if self.lamp_lit() { LAMP_LIT } else { ui.visuals().weak_text_color() };
+        let (dot, response) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, lamp);
+        let about = match (&self.input, self.ports.as_slice()) {
+            (None, _) => "MIDI is not available".to_string(),
+            (Some(_), []) => "No MIDI controller. The lamp lights when one sends.".to_string(),
+            (Some(_), ports) => format!("Lights when a controller sends. Listening to: {}", ports.join(", ")),
+        };
+        response.on_hover_text(about);
+    }
+
+    /// Stop waiting for a control to be moved, if the mapping list was.
+    pub fn stop_learning(&mut self) {
+        if self.learning.is_some() {
+            self.learn(None);
+        }
+    }
+
+    /// The controller's page of the MIDI window: what is listened to, what
+    /// the pad does, and the mapping list.
+    pub fn contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            self.lamp(ui);
             let problem = self.input.as_ref().and_then(|i| i.error.clone());
-            match (&self.input, self.ports.as_slice(), problem) {
-                (None, _, _) => {
+            match (&self.input, self.ports.as_slice()) {
+                (None, _) => {
                     ui.colored_label(ui.visuals().error_fg_color, "MIDI is not available");
                 }
-                (Some(_), [], Some(problem)) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, "MIDI is not available")
-                        .on_hover_text(problem);
+                (Some(_), []) => {
+                    ui.weak("No MIDI input found. A controller is picked up when it is plugged in.");
                 }
-                (Some(_), [], None) => {
-                    ui.weak("No MIDI controller");
-                }
-                (Some(_), ports, problem) => {
-                    let names = ui.add(egui::Label::new(format!("MIDI: {}", ports.join(", "))).truncate());
-                    if let Some(problem) = problem {
-                        ui.colored_label(ui.visuals().warn_fg_color, "!").on_hover_text(problem);
-                        names.on_hover_text("One controller could not be listened to");
-                    }
+                (Some(_), ports) => {
+                    ui.add(egui::Label::new(format!("Listening to: {}", ports.join(", "))).truncate());
                 }
             }
+            if let Some(problem) = problem {
+                ui.colored_label(ui.visuals().warn_fg_color, "!").on_hover_text(problem);
+            }
+        });
+        if let Some(message) = &self.file_error {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
 
-            ui.separator();
+        ui.horizontal(|ui| {
             ui.label("Pad");
             let modes = [
                 (PadMode::Fade, "Crossfade", "The pad is the crossfader: left is deck A"),
@@ -205,46 +218,7 @@ impl Midi {
             for (mode, name, hint) in modes {
                 ui.selectable_value(&mut self.pad_mode, mode, name).on_hover_text(hint);
             }
-
-            ui.separator();
-            if ui.add(egui::Button::new("Mapping…").selected(self.window_open)).clicked() {
-                self.window_open = !self.window_open;
-            }
-        }
-    }
-
-    /// The mapping window, if it is open.
-    pub fn window(&mut self, ctx: &egui::Context) {
-        let mut open = self.window_open;
-        egui::Window::new("MIDI controller")
-            .open(&mut open)
-            .default_width(430.0)
-            // Over the library, so that the decks and the mixer stay in view.
-            .default_pos([400.0, 400.0])
-            // Without this the window is taken to be taller than it is
-            // and pushed up over the mixer strip.
-            .default_height(300.0)
-            .resizable(false)
-            .show(ctx, |ui| self.window_contents(ui));
-        self.window_open = open;
-        if !open && self.learning.is_some() {
-            self.learn(None);
-        }
-        // While waiting for a control, nothing else wakes the window.
-        if self.learning.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-    }
-
-    fn window_contents(&mut self, ui: &mut egui::Ui) {
-        if self.ports.is_empty() {
-            ui.weak("No MIDI input found. A controller is picked up when it is plugged in.");
-        } else {
-            ui.label(format!("Listening to: {}", self.ports.join(", ")));
-        }
-        if let Some(message) = &self.file_error {
-            ui.colored_label(ui.visuals().warn_fg_color, message);
-        }
+        });
 
         ui.horizontal(|ui| {
             ui.label("Pad width when scratching");
@@ -265,8 +239,12 @@ impl Midi {
         });
         ui.separator();
         ui.weak("Press Learn, then move the knob or press the button on the controller.");
+        // While waiting for a control, nothing else wakes the window.
+        if self.learning.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
 
-        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             egui::Grid::new("midi-mapping").num_columns(3).striped(true).show(ui, |ui| {
                 for target in Target::all() {
                     ui.label(target.label());

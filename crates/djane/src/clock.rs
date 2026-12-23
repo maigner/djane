@@ -18,7 +18,6 @@ pub struct ClockUi {
     settings: ClockSettings,
     /// The settings the clock has and the file holds.
     applied: ClockSettings,
-    window_open: bool,
     looked_at: Option<Instant>,
     /// A problem with the settings file.
     file_error: Option<String>,
@@ -39,16 +38,10 @@ impl ClockUi {
             file,
             applied: settings.clone(),
             settings,
-            window_open: false,
             looked_at: None,
             file_error,
         };
         clock.look_for_ports();
-        // For pictures of the window in a particular state.
-        #[cfg(feature = "screenshot")]
-        if std::env::var("DJANE_SHOT").is_ok_and(|show| show.contains("clock-window")) {
-            clock.window_open = true;
-        }
         clock
     }
 
@@ -86,15 +79,31 @@ impl ClockUi {
         self.out.stop();
     }
 
-    /// The clock's part of the mixer strip.
-    pub fn strip(&mut self, ui: &mut egui::Ui) {
+    /// A word on what the sampler is doing, for the top bar; nothing while
+    /// it is stopped.
+    pub fn state_text(&self) -> Option<&'static str> {
+        match self.out.status().transport {
+            Transport::Stopped => None,
+            Transport::Armed => Some("sampler starts on ONE…"),
+            Transport::Running => Some("sampler running"),
+        }
+    }
+
+    /// The clock's page of the MIDI window: what is being sent, the buttons
+    /// that start and stop the sampler, and the clock's settings.
+    pub fn contents(&mut self, ui: &mut egui::Ui) {
         let status = self.out.status();
         let sending = !self.out.open_ports().is_empty();
-        ui.label("Clock");
-        if !sending {
-            let why = if self.settings.ports.is_empty() { "off" } else { "output not connected" };
-            ui.weak(why);
-        } else {
+        ui.horizontal(|ui| {
+            if !sending {
+                let why = if self.settings.ports.is_empty() {
+                    "The clock is off: no output is ticked below."
+                } else {
+                    "The clock's output is not connected."
+                };
+                ui.weak(why);
+                return;
+            }
             let tempo = status.bpm.map_or("–".to_string(), |bpm| format!("{bpm:.1}"));
             let master = status.master.map_or("–", DeckId::letter);
             ui.label(RichText::new(format!("{tempo} BPM")).strong())
@@ -119,7 +128,7 @@ impl ClockUi {
             }
             let running = status.transport == Transport::Running;
             if ui
-                .add(egui::Button::new("Stop").selected(false))
+                .button("Stop")
                 .on_hover_text(if running { "Stop the sampler" } else { "Send Stop to the sampler" })
                 .clicked()
             {
@@ -128,28 +137,9 @@ impl ClockUi {
             if running {
                 ui.weak("running");
             }
-        }
-        if ui.add(egui::Button::new("Clock…").selected(self.window_open)).clicked() {
-            self.window_open = !self.window_open;
-        }
-    }
+        });
+        ui.separator();
 
-    /// The clock's settings window, if it is open.
-    pub fn window(&mut self, ctx: &egui::Context) {
-        let mut open = self.window_open;
-        egui::Window::new("MIDI clock")
-            .open(&mut open)
-            .default_width(380.0)
-            .default_pos([790.0, 400.0])
-            // Without this the window is taken to be taller than it is
-            // and pushed up over the mixer strip.
-            .default_height(220.0)
-            .resizable(false)
-            .show(ctx, |ui| self.window_contents(ui));
-        self.window_open = open;
-    }
-
-    fn window_contents(&mut self, ui: &mut egui::Ui) {
         ui.label("Send the clock to");
         // The outputs there are, and chosen ones that are not there now.
         let mut names: Vec<String> = self.out.available_ports().to_vec();
@@ -165,8 +155,11 @@ impl ClockUi {
             let present = self.out.available_ports().contains(&name);
             let mut chosen = self.settings.ports.contains(&name);
             let label = if present { name.clone() } else { format!("{name} (not connected)") };
-            crate::theme::outline_tick_boxes(ui);
-            if ui.checkbox(&mut chosen, label).changed() {
+            let ticked = ui.scope(|ui| {
+                crate::theme::outline_tick_boxes(ui);
+                ui.checkbox(&mut chosen, label).changed()
+            });
+            if ticked.inner {
                 if chosen {
                     self.settings.ports.push(name);
                 } else {

@@ -312,14 +312,17 @@ As built in milestone 7.
 
 **Ports.** The app listens to every MIDI input there is, on any channel, and
 looks once a second for ports that have come or gone; there is nothing to
-select. The mixer strip names the ports and has a lamp that lights when
-anything arrives. Messages that are not controllers or notes (clock, active
-sensing) are ignored.
+select. Everything to do with MIDI is in one window, opened with "MIDI…" in
+the top bar, with a page for the controller and a page for the clock. (It was
+a line in the mixer strip and two windows at first; moved out to leave the
+strip to the crossfader.) The controller's page names the ports; a lamp next to
+the "MIDI…" button, and on the page, lights when anything arrives. Messages
+that are not controllers or notes (clock, active sensing) are ignored.
 
 **Mapping.** The KP3's factory settings send pad X as CC 12, pad Y as CC 13 and
 touch on/off as CC 92 (**VERIFY** with `midi-monitor`, milestone 0); these are
-the mapping the app starts with. "Mapping…" in the mixer strip opens a window
-listing everything that can be mapped: press Learn next to an entry, then move
+the mapping the app starts with. The controller's page of the MIDI window
+lists everything that can be mapped: press Learn next to an entry, then move
 the knob or press the button. A control does one thing and a thing has one
 control; Clear unmaps, "KP3 preset" starts over. The mapping is kept in
 `midi.toml` in the settings folder:
@@ -345,7 +348,8 @@ What can be mapped: the pad (`pad.x`, `pad.y`, `pad.touch`), the pad's mode
   flat / zero at the knob's middle step (64). A pitch knob covers the range the
   deck's pitch control is set to.
 
-**The pad's three modes**, chosen in the mixer strip or by mapped buttons:
+**The pad's three modes**, chosen on the controller's page of the MIDI window
+or, while playing, by mapped buttons (or keys in `keys.toml`):
 
 - **Crossfade** — X is the crossfader, absolute: left is deck A.
 - **Scratch A / Scratch B** — a finger on the pad is a hand on that deck's
@@ -631,7 +635,8 @@ The clock does not listen to the audio. It is computed from the followed deck's
 beat grid and its current speed, which is exact and has no detection lag.
 
 - 24 ticks per beat, plus Start and Stop. (Continue is not used.)
-- **Where it goes**: "Clock…" in the mixer strip lists the MIDI outputs; the
+- **Where it goes**: the clock's page of the MIDI window ("MIDI…" in the top
+  bar) lists the MIDI outputs; the
   clock goes to the ones ticked, any number of them. None is ticked to begin
   with, so nothing is sent until you choose. A chosen output that is not there
   is opened when it turns up, and closed when it goes.
@@ -658,7 +663,7 @@ beat grid and its current speed, which is exact and has no detection lag.
   runs up to 3 % fast or slow until its ticks are on the nearest beat again,
   which takes up to 8 s for half a beat at 126 BPM. The bar is then wherever it
   falls: press "Start on ONE" again to put it right.
-- **Offset** in milliseconds ("Clock…"), positive for a later sampler. The
+- **Offset** in milliseconds (on the clock's page), positive for a later sampler. The
   output delay the audio device reports is allowed for already: the engine's
   beat reports carry the moment they are heard. The offset is for the rest
   (the sampler's own reaction, the interface's MIDI delay), set by ear.
@@ -830,15 +835,20 @@ where only the fonts differ.
 │ ▶ CUE SYNC KEY ONE ◀grid▶  lvl ━●━  pitch ━●━ │ ▶ CUE SYNC KEY ONE lvl ━●━ pitch ━●━  │
 │ EQ   low ━●━   mid ━●━   high ━●━             │ EQ  low ━●━  mid ━●━  high ━●━        │
 ├───────────────────────────────────────────────┴───────────────────────────────────────┤
-│   A ━━━━━━━━●━━━━━━━━ B   curve: blend|cut   headroom ━●━                             │
+│   blend|cut           A ━━━━━━━━━━━━━━━━●━━━━━━━━━━━━━━━━ B          headroom ━●━     │
 │   headphones: cue ━●━ master      master meters                                       │
-│   ● MIDI: M4   Pad: crossfade | scratch A | scratch B   Mapping…                      │
-│   Clock 126.0 BPM deck A   Start on ONE | Stop   Clock…                               │
 ├──────────── PLAYLIST A ───────┬───────────── LIBRARY ─────────┬──────── PLAYLIST B ───┤
 │ 1 Track …        8A  126.0    │ search: ______________        │ 1 Track …  11B 128.0  │
 │ 2 Track …        7A  124.5    │ Artist – Title     8B  125.0  │ 2 Track …   analysing │
 └───────────────────────────────┴───────────────────────────────┴───────────────────────┘
 ```
+
+The top bar has the output device, "Settings…" and "MIDI…" with its lamp, and
+says in a word when the sampler is waiting for the ONE or running. The
+crossfader sits in the middle of the mixer strip, under the gap between the
+decks, with its curve to the left and the headroom to the right. "Start on
+ONE" and "Stop" for the sampler are on the clock's page of the MIDI window, and
+can be given to a controller button or a key.
 
 ---
 
@@ -1176,8 +1186,8 @@ the window does with a mapped control (`midi_control` and `midi_press` in
 
 Open, needs the KP3 (KP3 MIDI OUT into the M4's MIDI IN):
 
-- [ ] The mixer strip shows "MIDI: M4" and the lamp lights when the pad is
-      touched. If not, `djane-cli midi-monitor` shows what the KP3 sends, and
+- [ ] The MIDI window ("MIDI…" in the top bar) says "Listening to: M4" and
+      the lamp next to the button lights when the pad is touched. If not, `djane-cli midi-monitor` shows what the KP3 sends, and
       the mapping can be learned to match.
 - [ ] Crossfade mode: the pad's X is the crossfader, left is deck A, and it
       feels immediate.
@@ -1230,8 +1240,8 @@ it reaches the ears through the M4 is for the ears (and the offset).
 Open, needs the sampler (M4 MIDI OUT to the sampler's MIDI IN, sampler set to
 follow external clock):
 
-- [ ] "Clock…": tick the M4. The sampler shows the deck's tempo and follows
-      the pitch control.
+- [ ] "MIDI…", page "Clock": tick the M4. The sampler shows the deck's tempo
+      and follows the pitch control.
 - [ ] "Start on ONE" with a deck playing: the sampler starts on the deck's
       ONE. Set the offset until a sampler kick sits on the deck's kick.
 - [ ] It stays on the beat and on the bar for 10 minutes.

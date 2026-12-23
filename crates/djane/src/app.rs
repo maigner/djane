@@ -206,6 +206,9 @@ pub struct App {
     /// The key-lock quality this run was started with.
     running_quality: String,
     settings_window: SettingsWindow,
+    /// The MIDI window, and which of its pages is shown.
+    midi_window_open: bool,
+    midi_page: MidiPage,
     /// The keyboard shortcuts, the same as shown in the settings window,
     /// and what is wrong with their file, if anything.
     keys: KeyMap,
@@ -287,11 +290,9 @@ impl App {
             headroom_db: settings.headroom_db,
             chosen_device: settings.output_device.clone(),
             running_quality: settings.key_lock_quality.clone(),
-            // Open from the start only for pictures of it.
-            settings_window: SettingsWindow {
-                open: cfg!(feature = "screenshot")
-                    && std::env::var("DJANE_SHOT").is_ok_and(|show| show.contains("settings-window")),
-            },
+            settings_window: SettingsWindow { open: shown_for_a_picture("settings-window") },
+            midi_window_open: shown_for_a_picture("midi-window") || shown_for_a_picture("clock-window"),
+            midi_page: if shown_for_a_picture("clock-window") { MidiPage::Clock } else { MidiPage::Controller },
             keys_listing: keys.listing(),
             keys,
             keys_problem,
@@ -887,6 +888,17 @@ impl App {
             if ui.add(egui::Button::new("Settings…").selected(self.settings_window.open)).clicked() {
                 self.settings_window.open = !self.settings_window.open;
             }
+            if ui
+                .add(egui::Button::new("MIDI…").selected(self.midi_window_open))
+                .on_hover_text("The controller and its mapping, and the clock for a sampler")
+                .clicked()
+            {
+                self.midi_window_open = !self.midi_window_open;
+            }
+            self.midi.lamp(ui);
+            if let Some(state) = self.clock.state_text() {
+                ui.weak(state);
+            }
             ui.separator();
             self.status(ui);
         });
@@ -1313,17 +1325,19 @@ impl App {
     fn mixer(&mut self, ui: &mut egui::Ui) {
         crate::theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("A").strong().color(DECK_COLOURS[0]));
-                ui.spacing_mut().slider_width = (ui.available_width() * 0.42).max(120.0);
-                let slider = egui::Slider::new(&mut self.crossfader, 0.0..=1.0).show_value(false);
-                let response = ui.add(slider).on_hover_text("Crossfader. Double-click for centre.");
-                if reset_on_double_click(response, &mut self.crossfader, 0.5) {
-                    self.audio.send(Command::SetCrossfader(self.crossfader));
-                }
-                ui.label(RichText::new("B").strong().color(DECK_COLOURS[1]));
+            // The crossfader in the middle of the strip, under the gap
+            // between the decks; its curve to the left, headroom to the right.
+            let row = ui.available_rect_before_wrap();
+            let height = ui.spacing().interact_size.y + 4.0;
+            let row = Rect::from_min_size(row.min, vec2(row.width(), height));
+            let fader_width = (row.width() * 0.46).clamp(200.0, 640.0);
+            // The slider itself is centred; its letters sit beside it.
+            let fader = Rect::from_center_size(row.center(), vec2(fader_width, height));
+            let left = Rect::from_min_max(row.min, pos2(fader.left() - 30.0, row.bottom()));
+            let right = Rect::from_min_max(pos2(row.right() - 236.0, row.top()), row.max);
+            let part = |rect: Rect, layout: Layout| egui::UiBuilder::new().max_rect(rect).layout(layout);
 
-                ui.separator();
+            ui.scope_builder(part(left, Layout::left_to_right(Align::Center)), |ui| {
                 let mut curve = self.curve;
                 ui.selectable_value(&mut curve, Curve::Blend, "Blend")
                     .on_hover_text("Smooth crossfade");
@@ -1333,8 +1347,23 @@ impl App {
                     self.curve = curve;
                     self.audio.send(Command::SetCurve(curve));
                 }
-
-                ui.separator();
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = fader_width;
+                let slider = egui::Slider::new(&mut self.crossfader, 0.0..=1.0).show_value(false);
+                let response = ui.put(fader, slider).on_hover_text("Crossfader. Double-click for centre.");
+                if reset_on_double_click(response, &mut self.crossfader, 0.5) {
+                    self.audio.send(Command::SetCrossfader(self.crossfader));
+                }
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                for (letter, at, anchor, colour) in [
+                    ("A", fader.left_center() - vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, DECK_COLOURS[0]),
+                    ("B", fader.right_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, DECK_COLOURS[1]),
+                ] {
+                    ui.painter().text(at, anchor, letter, font.clone(), colour);
+                }
+            });
+            ui.scope_builder(part(right, Layout::left_to_right(Align::Center)), |ui| {
                 ui.label("Headroom");
                 ui.spacing_mut().slider_width = 90.0;
                 let slider =
@@ -1348,6 +1377,7 @@ impl App {
                     self.audio.send(Command::SetHeadroom(gain));
                 }
             });
+            ui.advance_cursor_after_rect(row);
 
             ui.horizontal(|ui| {
                 ui.label("Headphones");
@@ -1378,12 +1408,34 @@ impl App {
                 ui.label(RichText::new("CLIP").strong().color(lamp));
             });
 
-            ui.horizontal(|ui| {
-                self.midi.strip(ui);
-                ui.separator();
-                self.clock.strip(ui);
-            });
         });
+    }
+
+    /// The MIDI window: the controller on one page, the clock on the other.
+    fn midi_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.midi_window_open;
+        egui::Window::new("MIDI")
+            .open(&mut open)
+            .default_width(440.0)
+            .default_pos([370.0, 150.0])
+            .default_height(460.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.midi_page, MidiPage::Controller, "Controller");
+                    ui.selectable_value(&mut self.midi_page, MidiPage::Clock, "Clock");
+                });
+                ui.separator();
+                match self.midi_page {
+                    MidiPage::Controller => self.midi.contents(ui),
+                    MidiPage::Clock => self.clock.contents(ui),
+                }
+            });
+        self.midi_window_open = open;
+        // The mapping list waits for a control only while it is in view.
+        if !open || self.midi_page != MidiPage::Controller {
+            self.midi.stop_learning();
+        }
     }
 }
 
@@ -1466,8 +1518,7 @@ impl eframe::App for App {
             }
         });
 
-        self.midi.window(ui.ctx());
-        self.clock.window(ui.ctx());
+        self.midi_window(ui.ctx());
         self.settings(ui.ctx());
 
         // Keep playheads and meters moving.
@@ -1494,6 +1545,19 @@ impl Drop for App {
             std::process::exit(0);
         }
     }
+}
+
+/// The pages of the MIDI window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MidiPage {
+    Controller,
+    Clock,
+}
+
+/// Whether a window is to be open from the start, for a picture of it
+/// (`DJANE_SHOT=<name>,…` in a build made for pictures).
+fn shown_for_a_picture(name: &str) -> bool {
+    cfg!(feature = "screenshot") && std::env::var("DJANE_SHOT").is_ok_and(|show| show.contains(name))
 }
 
 /// The name a routing goes by in the settings file.
