@@ -1,0 +1,10 @@
+[package]
+name = "djane-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+cpal = "0.18.2"
+djane-engine = { version = "0.1.0", path = "../djane-engine" }

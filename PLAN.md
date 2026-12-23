@@ -1,0 +1,957 @@
+# djane — plan
+
+A two-deck DJ application in Rust for live performance: MP3 playback from a local
+library, a master output and a headphone cue output on a MOTU M4, crossfade and scratch
+from a Korg KP3 or the touchpad, a 3-band EQ per deck, beat and key analysis with
+cached results, tempo matching with optional key-lock, and a MIDI clock for an
+external sampler.
+
+Target: this MacBook (Intel i7-8850H, x86_64, macOS 15) first; Linux as a second
+target from the same code.
+
+Status: milestones 0 and 1 are done and confirmed at the hardware, except for the
+KP3 checks (waiting for the KP3) and the 30-minute run. Milestone 2 is done and
+confirmed by hand. Milestone 3 is done and confirmed by hand, except for the key
+check, which is put off. Milestones 4 and 5 are done and confirmed by hand.
+Milestone 6 is built and tested as far as it can be without a hand on the
+touchpad; its hands-on checks are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
+that those checks settle before anything is built on them.
+
+---
+
+## 1. What the app does
+
+| Requirement | How it is met |
+|---|---|
+| Two simultaneous tracks | Both decks mixed in the app; master mix → M4 out 1/2 → main speakers |
+| Play MP3 from disk | Whole track decoded to RAM on load (needed for scratch and reverse) |
+| Crossfade + scratch via KP3 | MIDI input with a KP3 preset and MIDI-learn |
+| Crossfade + scratch without the pad | Mouse/touchpad on the crossfader and on the waveform |
+| Simple library search | One root folder, in-memory index, type-to-search |
+| Separate playlist per deck | Playlist A and Playlist B, persisted as `.m3u8` |
+| Pre-listen on headphones | Cue bus → M4 out 3/4 → mixer → headphones on the mixer; per-deck CUE and a cue/master blend (section 6) |
+| Beat detection | Offline analysis when a track is added to a playlist |
+| MIDI clock to a sampler | Clock derived from the master deck's beat grid and current speed |
+| Tempo match | BPM shown in playlists, pitch control, SYNC to the other deck |
+| Key-lock | Per-deck KEY switch, on by default; time-stretcher in the deck (section 4) |
+| 3-band EQ per deck | Low / mid / high with full kill, in the app, ahead of the cue tap (section 4) |
+| Key detection | Analysed with the tempo; shown in playlists; compatible tracks marked (sections 7, 8) |
+| Tempo and key cache next to the MP3 | Hidden sidecar file `.<track>.mp3.djane.json` |
+| Tell the app where the ONE is | "Set ONE" at the playhead, stored in the sidecar |
+
+Out of scope for the first version: effects, recording, streaming services,
+formats other than MP3 (the decoder supports more; enabling them later is cheap).
+
+---
+
+## 2. Hardware setup
+
+```
+                    USB-C
+   MacBook ◄──────────────────► MOTU M4
+                                 │  out 1/2 ──────────► main speakers  (master mix; big knob = volume)
+                                 │  out 3/4 ──────────► mixer channel ──► headphones  (cue)
+                                 │  phones  ── not used  (it carries out 1/2, the master)
+                                 │
+   KP3  MIDI OUT ───────────────►│ MIDI IN
+   sampler MIDI IN ◄─────────────│ MIDI OUT   (clock)
+```
+
+- The M4 has four line outputs and one MIDI in / one MIDI out on 5-pin sockets, so
+  it covers audio and both MIDI connections. A separate USB MIDI interface is
+  not required.
+- The master mix is on outputs 1/2 so that the M4's big monitor knob, which acts
+  on those outputs, is the main volume control.
+- The cue feed is on outputs 3/4 and goes into a mixer channel; the headphones
+  plug into the mixer. That channel must feed the mixer's headphones without
+  reaching its main output (PFL/cue button, or the channel fader kept down).
+- Outputs 3/4 have no knob and leave the M4 at full level, so headphone volume is
+  set on the mixer. Start with that mixer channel turned down.
+- The M4's own headphone socket plays outputs 1/2 only and cannot be switched to
+  3/4. It would carry the master mix, so it is not used for pre-listening.
+- If the KP3 should also follow the clock (for its tempo-synced effects), chain it
+  from the sampler's MIDI THRU, or connect the KP3 by USB as a second MIDI port.
+  **VERIFY:** that the KP3's USB MIDI works on macOS 15 with Apple's built-in
+  driver. Korg's own KP3 driver stops at macOS 10.14 and Korg says to use Apple's
+  driver from 10.15 on, but does not name the KP3 specifically.
+- Set the M4 to 44.1 kHz. Most MP3s are 44.1 kHz, and matching rates lets the
+  app play them without resampling.
+- On Linux the M4 is a class-compliant 4-channel device; no driver needed.
+
+---
+
+## 3. Architecture
+
+```
+            ┌──────────────────────── UI thread (egui) ───────────────────────┐
+            │ decks · waveforms · crossfader · library search · playlists     │
+            └───────┬──────────────────────────────▲─────────────────┬────────┘
+           commands │ (lock-free queue)            │ state           │ jobs
+                    ▼                              │ (atomics)       ▼
+ MIDI in ──► ┌──────────────── audio callback (real time) ───┐   ┌── worker pool ──┐
+ (KP3)       │ Deck A ─┐                                     │   │ decode MP3      │
+             │         ├─ crossfader ─ routing ─► 4 ch out   │   │ analyse beats   │
+             │ Deck B ─┘                                     │   │ build waveform  │
+             └──────────────┬────────────────────────────────┘   │ read/write      │
+                            │ beat position + tempo snapshot     │ sidecars        │
+                            ▼                                    └─────────────────┘
+                  MIDI clock thread ──► MIDI out (sampler)
+```
+
+Rules for the audio callback: no allocation, no locks, no file or MIDI I/O.
+Commands arrive over a single-producer queue; decoded tracks are handed over as
+ready-made buffers and returned to a worker thread to be freed.
+
+### Workspace layout
+
+```
+djane/
+  Cargo.toml              workspace
+  crates/
+    djane-analysis/       decode, beat/tempo and key analysis, waveform peaks, sidecar I/O
+    djane-engine/         decks, resampler, key-lock, scratch model, EQ, crossfader, routing
+    djane-audio/          audio devices: find an output, run the engine on it
+    djane-midi/           MIDI input mapping + learn, MIDI clock generator
+    djane-library/        folder scan, tag reading, search index, playlists, settings
+    djane/                the app: egui UI, config, wiring  (binary)
+    djane-cli/            `devices`, `tone`, `play`, `mix`, `midi-monitor`, `analyze`, `sidecars`,
+                          `clock-test`  (binary)
+```
+
+The engine and analysis crates have no UI or device dependencies, so they are
+tested headless by rendering audio into buffers. `djane-audio` was added during
+milestone 1 so that the app and the command-line tool share one device layer.
+
+### Libraries
+
+| Purpose | Crate | Why |
+|---|---|---|
+| Audio output | `cpal` | CoreAudio on macOS, ALSA/JACK on Linux, multi-channel devices |
+| MP3 decode | `symphonia` | Pure Rust, no system dependencies |
+| Key-lock | `signalsmith-stretch` | Rust wrapper around the Signalsmith Stretch C++ library; both MIT; made for real-time use. Building it needs a C++ compiler and libclang |
+| MIDI I/O | `midir` | CoreMIDI + ALSA from one API |
+| UI | `egui` / `eframe` | Single binary, custom-painted waveforms, runs on macOS and Linux |
+| Real-time queues | `rtrb` | Wait-free single-producer/single-consumer ring buffer |
+| FFT | `realfft` | For the onset detector and the key detector |
+| Tags | `lofty` | ID3 artist/title/album |
+| Scan, parallelism | `rayon` | Tag reading in parallel, background analysis (the folder walk itself is a few lines of standard library) |
+| Search | `unicode-normalization` | Accent-insensitive matching |
+| File dialogs | `rfd` | Native open/save dialogs |
+| Files | `serde`, `serde_json`, `toml`, `directories` | Sidecars, config, app data paths |
+
+Everything is permissively licensed. The key-lock library is the only C++
+dependency; it needs a C++ compiler and libclang at build time (both come with
+the Xcode command-line tools on macOS; on Linux, g++ or clang plus the
+`libclang-dev` package). Beat and key analysis are written in this project
+rather than bound from aubio or QM-DSP, which are GPL; the algorithms in section 7
+are a few hundred lines each. The EQ is a handful of standard filters and needs
+no library.
+
+---
+
+## 4. Audio engine
+
+Signal chain per deck, in the default routing:
+
+```
+track ─► direct path / key-lock ─► EQ ─┬─► level ─► crossfader ─► master bus ─► out 1/2
+                                       └─► CUE switch ──────────► cue bus ────► out 3/4
+```
+
+**Deck.** Holds a decoded track (interleaved stereo `f32`, about 20 MB per minute)
+and a playhead as a fractional frame position. A deck has two ways of producing
+sound and switches between them with a short crossfade (about 10 ms):
+
+- **Direct path.** Each output frame is read at `position`, and the position
+  advances by `rate`. At `rate = 1.0` with matching sample rates, samples are
+  copied unchanged; otherwise 4-point Hermite interpolation. Pitch moves with
+  speed, like vinyl. No latency. This path handles scratch and reverse.
+- **Key-lock path.** The track is fed through a time-stretcher that changes tempo
+  and leaves pitch alone.
+
+**Which path is used**
+
+| Situation | Path |
+|---|---|
+| KEY off | Direct |
+| KEY on, pitch control at zero | Direct (bit-exact; nothing to correct) |
+| KEY on, pitch control moved | Key-lock |
+| Deck held for scratching, or spinning up/down | Direct, whatever KEY says |
+
+Scratching through a time-stretcher sounds wrong and responds late, so a held
+deck always drops to the direct path and returns to key-lock once it is back at
+steady speed.
+
+**Key-lock details, as built**
+
+- KEY is a switch on each deck. Decks start with it on; `key_lock = false` in
+  `settings.toml` changes that (a settings screen comes with milestone 9).
+- The stretcher delays what passes through it by about 120 ms. Because the
+  whole track is in memory, the deck feeds it from that far *ahead* of the
+  playhead, so what comes out belongs to the playhead's position. What is
+  heard, the waveform, SYNC and the MIDI clock stay aligned: measured, a click
+  comes out within 0.3 ms of where the playhead says it is, with no drift over
+  five minutes.
+- After a jump (seek, load, a sync jump) the stretcher starts afresh on the
+  audio just before the playhead, so that it is at full level from the first
+  sample. That costs a burst of work once per jump; two decks never do it in
+  the same buffer.
+- Sync works on the playhead, which moves the same way with or without
+  key-lock, so synced decks stay in step either way.
+- Two settings of the library can be chosen with `key_lock_quality` in
+  `settings.toml`: `"high"` (the default, the library's standard setting) and
+  `"light"` (shorter analysis blocks, work spread evenly; about half the peak
+  load). Which sounds acceptable has to be judged by ear.
+- Load on this Mac at 256 frames, both decks stretching, measured on a real
+  output stream: the worst buffer took 50 % of the time available on "high" and
+  26 % on "light"; without key-lock it is 3 %.
+- Speeds outside half to double are played plainly, pitch moving with speed.
+- The stretcher works on the track's own samples and corrects for a track whose
+  sample rate differs from the device's in the same step.
+
+**Scratch, as built.** A deck's record is moved by the motor, by a hand, or
+is coasting back to the motor's speed after a hand has let go.
+
+- A hand (the mouse now, the KP3's pad in milestone 7) reports where it wants
+  the playhead, with the time of each report. The engine replays the path
+  through those reports a short, fixed delay later (40 ms for the mouse), by
+  which time both ends of each stretch are known, and glides along it. That is
+  what keeps the pitch steady though reports come only sixty times a second and
+  at uneven moments; the price is that the sound follows the hand by that delay.
+  The waveform itself follows the hand at once.
+- Under a hand the record sounds as a record does, forward or backward, pitch
+  moving with speed, whether the deck is switched to play or not. Key-lock
+  steps aside (with a short crossfade) and comes back once the record is up to
+  speed again.
+- When the hand lets go of a deck that was playing in step with the other one
+  when it was grabbed (matched by SYNC, by Hold, or by hand: the same tempo and
+  the beats together), the deck goes back, with a short fade, to where it would
+  be had nobody touched it. It is then in step again, bar for bar.
+- Any other playing deck picks up the motor's speed from where the hand left
+  it, within about 80 ms; a stopped deck comes to rest there. That is how a
+  track is moved to another place by hand.
+- The hand cannot move the playhead past the ends of the track.
+
+**Two fingers on the trackpad.** With the pointer over a deck's zoomed waveform,
+a stroke of two fingers is a nudge or a scratch, depending on which way it
+goes; that is settled by the first three points the fingers travel and holds
+until they lift.
+
+- **Sideways: nudge.** A playing deck is moved against where it would
+  otherwise be, 2 ms per point scrolled: to the left is forward. It follows the
+  fingers as they move and has arrived about a tenth of a second after they
+  stop, by running faster or slower for a moment (at most 70 % faster, 35 %
+  slower). The pitch control stays where it is, and with key-lock on the pitch
+  does not move. On a stopped deck it moves the playhead directly.
+- **Up and down: scratch.** The record is under the fingers as under the mouse:
+  4 ms of track per point, up is forward. While the fingers rest it is held;
+  when they lift it is let go, with the same rules for going back into step.
+- The strokes are read from the window's raw scroll events. The window's own
+  scroll value is smoothed over several frames, and macOS goes on sending
+  "coasting" events after the fingers lift; both are left out, so that a deck
+  stops when the fingers stop and a scratch ends when they lift.
+- A mouse wheel has no strokes; its notches nudge.
+- Directions assume natural scrolling, the macOS default.
+
+**Scratch, nudge and sync hold.** A held deck that is scratched is left to the
+hand, and is back in step when the hand has let go. A held deck that is
+nudged stays where the nudge left it: hold then keeps the tempo matched and
+that offset, so a pair whose grids are slightly out can be corrected by ear.
+A held deck does not follow the other deck while that one is under a hand.
+
+**Crossfader.** One value 0..1 with two curves: constant-power (blending) and sharp
+cut (scratching). Applied as smoothed per-deck gain.
+
+**EQ.** Each deck has a 3-band EQ: low, mid, high.
+
+- Built as a crossover: the signal is split at 250 Hz and 2.5 kHz (both
+  adjustable in settings) with 24 dB/octave Linkwitz-Riley filters, each band gets
+  its own gain, and the bands are summed again. This design sums back to a flat
+  response when the knobs are at centre.
+- Each knob runs from full kill to +6 dB, with unity at centre. Double-click
+  returns a knob to centre; each band also has a kill button.
+- With all three knobs at centre the EQ is bypassed and the signal passes
+  unchanged.
+- Gain changes are smoothed, so fast moves and kills do not click.
+- The EQ sits before the cue tap, so the headphones hear the EQ'd deck, as on a
+  DJ mixer.
+- CPU cost is a few filters per deck, which is negligible next to key-lock.
+
+**Levels.** Both decks share one mixer channel, so their balance is set in the
+app: each deck has a level control and a meter, and analysis supplies an automatic
+gain offset so tracks start at similar loudness. The master bus has a meter with
+a clip indicator and a headroom trim, because two decks summed at full level, or
+an EQ band boosted, can exceed full scale.
+
+**Routing.** The engine produces four buses — Deck A, Deck B, Master, Cue — and a
+routing preset maps buses to output channel pairs (section 6).
+
+**Device handling.** Device, sample rate and buffer size (default 256 frames) are
+chosen in settings and remembered. If the device disappears mid-set, the engine
+keeps its state and reopens when the device returns. With a 2-channel device
+(laptop speakers), the Master bus is used so the app is usable without the M4.
+
+---
+
+## 5. Controls
+
+### KP3 (MIDI)
+
+The KP3's factory settings send pad X as CC 12, pad Y as CC 13 and touch on/off
+as CC 92; these ship as the default mapping. Every mapping is also assignable by
+MIDI-learn (click a control, move the pad), which covers a KP3 with changed
+settings, its other controls (level slider, FX depth knob, buttons), and other
+controllers. EQ knobs, kills and deck levels are learnable like everything else.
+
+Two pad modes, switched from the UI or a mapped KP3 button:
+
+- **Crossfade mode** — X is the crossfader, absolute.
+- **Scratch mode** — touching grabs the selected deck; X moves the record
+  (pad width = configurable amount of audio, default one beat); Y is the
+  crossfader with the cut curve, so one finger can scratch and cut. Releasing lets
+  the deck spin back up.
+
+MIDI devices are hot-pluggable. With no pad present, nothing changes in the UI
+except the MIDI indicator.
+
+### Mouse / touchpad
+
+- Crossfader: drag the slider; keys for hard-left / centre / hard-right.
+- Scratch: press and drag on the zoomed waveform — the audio under the cursor
+  stays under the cursor. Release to resume.
+- Two fingers on the trackpad over the zoomed waveform: sideways nudges the deck
+  (2 ms per point, left is forward), up and down scratches it (4 ms per point,
+  up is forward).
+- Seek: click on the overview waveform.
+- EQ and level: drag a knob up/down or scroll over it; double-click resets it.
+
+### Keyboard
+
+As built in milestone 2: `⌘F` (Ctrl+F on Linux) puts the cursor in the search
+field; up and down move through the results; `Enter` adds the selected result to
+playlist A and `Shift+Enter` to playlist B.
+
+Still to come, with the key map in milestone 9: typing anywhere to search, and
+keys for play/pause, cue, sync, key-lock and set ONE per deck, editable in the
+config file.
+
+---
+
+## 6. Output routing and pre-listen
+
+Routing is one small table that maps the engine's buses to output pairs. Three
+presets are built; "Master + cue" is the default.
+
+**Preset 1 — "Master + cue" (default)**
+
+- Master mix (A + B through levels and crossfader) → out 1/2 → main speakers.
+  The M4's big monitor knob is the main volume.
+- Cue bus → out 3/4 → a mixer channel → headphones plugged into the mixer.
+  Headphone volume is set on the mixer.
+- **CUE** on a deck sends that deck to the headphones after its EQ but before its
+  level control and the crossfader, so it is heard there at full level while
+  silent in the room.
+- A cue/master blend knob mixes the room sound into the headphones for
+  beat-matching by ear.
+- **Audition**: a track in the library or a playlist can be played straight to the
+  cue bus without loading it onto a deck.
+- Confirmed on the hardware: the M4's big knob changes the level of out 1/2 and
+  leaves out 3/4 alone.
+
+**Preset 2 — "Two channels"**
+
+- Deck A → out 1/2, Deck B → out 3/4, each on its own mixer channel; the app
+  crossfader still applies, and CUE bypasses it for that deck.
+- Pre-listen then happens on the mixer (PFL/cue button, headphones in the mixer).
+  The M4's headphone socket is no use in this preset (it carries Deck A only).
+
+**Preset 3 — "Stereo"** — Master → 1/2. For laptop speakers and development.
+
+---
+
+## 7. Analysis and the sidecar file
+
+Analysis runs when a track is added to a playlist (and can be run for a whole
+folder from `djane-cli`). It runs on a worker pool at low priority, capped at
+cores − 2, so it cannot disturb playback during a set. The playlist row shows
+"analysing…" until the BPM appears.
+
+**Steps, as built**
+
+1. Onset curve: about 172 times a second, how much new sound starts, from
+   the rise in the spectrum between one short frame and the next. Bass onsets
+   count three times over, so that the grid lands on the kicks and not on the
+   off-beat hi-hats, which are often the sharpest onsets.
+2. Tempo estimate: how the onset curve repeats, window by window, with a
+   preference for tempi near 120 BPM to settle half/double ambiguity (60 to
+   200 BPM are considered).
+3. One steady grid: a single beat length and phase are fitted to all onsets
+   of the track at once. This is what most dance music gets. It is precise
+   enough for the grid to stay on the beat over the whole track, and
+   breakdowns without drums cannot pull it off.
+4. Steadiness check: window by window, does the rhythm sit on that grid? If
+   three quarters of it does, the track is steady and has one segment.
+5. Otherwise the beats are followed one by one and described as several
+   steady segments, each fitted like the one grid above. This is the
+   "tempo(s)" in the sidecar: tracks with a tempo change, a live drummer, or
+   splices where the beat jumps.
+6. First guess at the ONE: the beat of four on which, over the track, most
+   new bass appears compared with the beat before. This is only a guess; the
+   user's setting always wins.
+7. Key: measure how much energy falls on each of the 12 pitch classes across
+   the track (corrected for tracks not tuned to A = 440 Hz), then match that
+   profile against the 12 major and 12 minor keys. The result is one key plus
+   a confidence.
+8. Loudness, for an automatic gain offset. It is measured and stored; nothing
+   applies it yet.
+
+Analysis takes a bit over a second per track on this Mac.
+
+**How it did on real music.** On the first 40 tracks of the music folder (90s
+dance and pop), 38 got one steady grid with a confidence of 75 % or more, at
+tempi such as 140.00, 128.98, 127.99 and 100.00. The other two are honest
+cases: one has splice points where the beat jumps, the other is swing at about
+174 BPM read at half tempo. Tracks above roughly 170 BPM may come out at half
+tempo; the ×2 button fixes that. Whether the grids sit right by ear, and how
+often the ONE guess is right, has not been judged yet.
+
+Key detection is less reliable than tempo detection. Compared from memory with
+the known keys of some of those tracks, it was right for about half and a fifth
+away (a neighbouring key on the wheel, which still mixes) for most of the rest.
+Low confidence is shown, and the key can be corrected by hand.
+
+**Sidecar** — `Song.mp3` → `.Song.mp3.djane.json`, in the same folder. The leading
+dot hides it in Finder and in Linux file managers:
+
+```json
+{
+  "version": 1,
+  "source":   { "size": 9482113, "mtime_s": 1793643730, "duration_s": 372.41 },
+  "analysis": { "rhythm": "djane-beat/1", "key": "djane-key/1",
+                "confidence": 0.97, "one_confidence": 0.41 },
+  "tempo": {
+    "bpm": 126.00,
+    "segments": [ { "start_s": 0.482, "bpm": 126.00, "beats": 781 } ]
+  },
+  "grid":     { "beats_per_bar": 4, "one_s": 0.482, "edited_by_user": true },
+  "key":      { "name": "A minor", "camelot": "8A", "confidence": 0.81, "edited_by_user": false },
+  "gain_db":  -2.1
+}
+```
+
+- Times are seconds from the first decoded sample. The same decoder is used for
+  analysis and playback, so positions line up exactly.
+- `size` + `mtime_s` detect a changed file. What analysis produced is then
+  measured again; what the user corrected is kept, because retagging a file
+  changes its size without changing its music.
+- `analysis` records which analyses have run, so that a track in which no beat
+  was found is not analysed again on every start.
+- `edited_by_user` protects manual corrections, separately for the grid and the
+  key: re-analysis never overwrites them.
+- The key is stored both as a name and as its Camelot code (the DJ wheel notation
+  where neighbouring codes mix well). Flats and sharps are written with plain
+  letters: "Eb minor", "F# minor".
+- A sidecar that lacks a section gets only that section computed and added, so a
+  later analysis feature does not force a full re-analysis of the library.
+- If the music folder is read-only, sidecars go to the app's cache folder, under
+  a name made from the track's path.
+- Waveform peaks are computed when a track is loaded (it takes a fraction of a
+  second) and are not stored.
+- Because the sidecar is hidden, moving or renaming a single MP3 by hand leaves it
+  behind: the track is analysed again and manual grid edits for it are lost.
+  Moving a whole folder keeps them together. `djane-cli sidecars` (not built
+  yet) will list and remove orphans.
+- If the music folder is synced (Nextcloud, for example), the sidecars are
+  synced with it.
+
+**Correcting the grid** (per deck, results saved to the sidecar at once):
+
+- **ONE** — the beat nearest the playhead becomes beat 1 of the bar.
+- **◀ ▶** shift the grid by 5 ms (1 ms with Shift held); **½** moves it by half
+  a beat, for a grid that sits on the off-beats; **×2** and **÷2** for
+  half/double errors; **Tap** (four taps or more) sets a steady tempo by hand,
+  with the last tap as the ONE; beats per bar are selectable (default 4).
+- The zoomed waveform shows eight seconds around the playhead with the beat
+  lines over it, each numbered within its bar, the ONE drawn heavier.
+
+**Correcting the key**: pick another from the Key list on the deck; saved to the
+sidecar at once and marked as edited.
+
+---
+
+## 8. Tempo and key matching
+
+As built in milestone 4.
+
+**What goes with what is playing**
+
+- The reference is the deck that is playing; if both play, the one the
+  crossfader favours. Its tempo and key are taken as they sound now, at its
+  current pitch setting.
+- In the playlists and the library, a track's tempo is shown in green when it
+  can be brought to the reference tempo within ±8 %, as it is or at half or
+  double time. Its key is shown in green when it is the same key, the relative
+  major or minor, or one step either way on the wheel.
+- Tempo and key are known for tracks that have been analysed: those that have
+  been in a playlist or on a deck, or all of them after **Analyse all** in the
+  library header (about a second per track, in the background; it writes a
+  hidden sidecar next to every track).
+- Search filters: `bpm:120-128` (or `bpm:126` for within half a BPM) and
+  `key:8A` (or several, `key:8A,9A,8B`). Tracks that have not been analysed
+  do not pass a filter.
+- The playlist File menu sorts by tempo or by key.
+
+**Pitch**
+
+- Each deck's pitch control has a row of its own and a range button that steps
+  through ±8, ±16 and ±50 %. The deck's title shows original and current BPM.
+- Without key-lock the pitch moves with the tempo, about 6 % per semitone; the
+  title then shows the key the deck actually sounds in ("8A ▶ 9A").
+
+**Sync**
+
+- **SYNC** matches a deck to the other one, once. Its speed is set so that both
+  play at the same tempo. If both are playing, it is also jumped, the short way
+  and with a 4 ms fade, to where its beats fall together with the other deck's;
+  bars too, if both tracks count the same beats to the bar. A stopped deck only
+  gets the tempo.
+- A track at about half or double the other's tempo is matched at that ratio
+  rather than bent to the same number: sync never moves a track by more than
+  about 40 % either way.
+- **Hold** keeps a deck matched: its tempo follows the other deck (also through
+  a tempo change in the other track or a move of its pitch control), small
+  drifts are eased out, and it starts in step when Play is pressed. Moving the
+  held deck's own pitch control ends the hold.
+- Sync works on the audio thread, on the beat grids from the sidecars, so the
+  match is exact to the sample: it is as good as the two grids are. A grid
+  corrected with the grid tools is used from the next sync on.
+- The pitch control shows the speed sync has set, and widens its range if it
+  has to.
+
+**Output delay.** The engine's positions run ahead of what is heard by the
+output delay (about 12 ms here: the audio system's delay plus one buffer; the
+status line shows it). The deck display, the ONE button and Tap allow for it,
+and ONE and Tap act when the mouse button goes down rather than when it comes
+back up.
+
+---
+
+## 9. MIDI clock
+
+The clock does not listen to the audio. It is computed from the master deck's beat
+grid and its current speed, which is exact and has no detection lag.
+
+- 24 ticks per beat, plus Start / Stop / Continue.
+- **Master deck**: chosen by button, or automatic (the deck the crossfader favours).
+  Changing master glides the tempo instead of jumping.
+- **Start on the ONE**: "Start sampler" arms and sends Start exactly at the next
+  bar line, so the sampler's bar matches the track's. "Re-sync" does Stop + Start
+  on the next ONE.
+- **During scratch or pause** the clock keeps running at the last steady tempo, so
+  the sampler does not stutter. (Option: stop the clock when the master stops.)
+- **Offset** in milliseconds, positive or negative, to line up the sampler with
+  what comes out of the speakers. The audio output latency reported by the device
+  is compensated automatically; the offset covers the rest.
+- The clock can be sent to more than one MIDI port at once (M4 MIDI OUT for the
+  sampler, KP3 by USB if that works).
+
+**Timing.** At 126 BPM a tick is due every 19.8 ms; the goal is jitter under 1 ms.
+The audio callback publishes "beat position at time T, beats per second" on every
+buffer; a dedicated high-priority thread extrapolates from that and sends each
+tick at its due time. `djane-cli clock-test` measures jitter by looping MIDI out
+back to MIDI in (one cable from the M4's MIDI OUT to its MIDI IN). If `midir`'s
+immediate send is not tight enough, the fallback is scheduled sending with
+timestamps (CoreMIDI on macOS, ALSA sequencer queue on Linux), which hands timing
+to the OS.
+
+---
+
+## 10. Library and playlists
+
+- One root folder, set in settings. Scanned recursively on start; tags read once
+  and cached in the app data directory, so later starts only look at changed files.
+- Search: case- and accent-insensitive, every word must match somewhere in
+  artist / title / album / file path. `bpm:120-128` filters on analysed tempo and
+  `key:8A` on analysed key (both arrive with milestone 4, once tracks have been
+  analysed).
+  Results update per keystroke; an index of 50 000 tracks is searched in memory
+  in well under a frame.
+- Playlist A and Playlist B: add from search, reorder by drag, remove, load to
+  deck, optional auto-load of the next track when a deck ends. Saved as
+  `playlist-a.m3u8` / `playlist-b.m3u8`; any `.m3u8` can be opened or saved under
+  another name.
+- The next track in each playlist is decoded ahead of time so loading is instant.
+  Together with the two decks and a preview, up to five decoded tracks are held
+  in memory, about 130 MB each for a six-minute track.
+- Where things are kept: settings in `settings.toml`, the playlists, and the
+  library index, under `~/Library/Application Support/djane` on macOS
+  (`~/.config`, `~/.local/share` and `~/.cache` on Linux). `--data-dir` puts
+  them all in a folder of your choice.
+
+### Screen layout
+
+```
+┌──────────────────────────── DECK A ───────────┬──────────────────── DECK B ───────────┐
+│ Artist – Title        8A  126.00 → 127.4 BPM  │ Artist – Title  11B  128.00 BPM       │
+│ [overview waveform ─────────▮───────────────] │ [overview waveform ──▮──────────────] │
+│ [zoomed waveform │ 1 │ 2 │ 3 │ 4 │ 1 │ …    ] │ [zoomed waveform  │ 1 │ 2 │ 3 │ …   ] │
+│ ▶ CUE SYNC KEY ONE ◀grid▶  lvl ━●━  pitch ━●━ │ ▶ CUE SYNC KEY ONE lvl ━●━ pitch ━●━  │
+│ EQ   low ━●━   mid ━●━   high ━●━             │ EQ  low ━●━  mid ━●━  high ━●━        │
+├───────────────────────────────────────────────┴───────────────────────────────────────┤
+│   A ━━━━━━━━●━━━━━━━━ B   curve: blend|cut   cue mix ━●━   clock: 127.4  ● master A   │
+├──────────── PLAYLIST A ───────┬───────────── LIBRARY ─────────┬──────── PLAYLIST B ───┤
+│ 1 Track …        8A  126.0    │ search: ______________        │ 1 Track …  11B 128.0  │
+│ 2 Track …        7A  124.5    │ Artist – Title     8B  125.0  │ 2 Track …   analysing │
+└───────────────────────────────┴───────────────────────────────┴───────────────────────┘
+```
+
+---
+
+## 11. Milestones
+
+Each milestone ends with something that can be run and checked.
+
+| # | Milestone | Done when |
+|---|---|---|
+| 0 | **Hardware spike** — workspace, `djane-cli devices`, `midi-monitor`, test tone per channel pair, play one MP3 | The M4 shows 4 outputs; a tone on 1/2 reaches the main speakers and a tone on 3/4 reaches the headphones on the mixer; the M4's MIDI ports are listed; touching the KP3 prints CC 12 / 13 / 92; the **VERIFY** items in sections 2 and 6 are answered |
+| 1 | **Engine + minimal UI** — two decks, load/play/pause/seek, pitch (direct path), 3-band EQ, levels and meters, crossfader, cue bus with CUE and cue mix, three routing presets, overview waveform | Two tracks play at once into the master; crossfade by mouse; killing the low band on one deck removes its bass without a click; a deck with CUE on is heard in the headphones while crossfaded out of the master; no dropouts at 256 frames for 30 min |
+| 2 | **Library + playlists** — scan, tags, search, two playlists, persistence, pre-decode of next track, audition on the cue bus | Find a track by typing, audition it in the headphones, add it to A or B, restart the app and the playlists are still there |
+| 3 | **Analysis + sidecars** — beat/tempo analysis, key detection, sidecar read/write, beat grid on zoomed waveform, Set ONE and grid tools, key correction | Adding a track writes a sidecar with tempo and key; re-adding it is instant; synthetic click tracks are measured within ±0.05 BPM; generated chord progressions in known keys are identified; grid and key edits survive a restart |
+| 4 | **Tempo and key match** — BPM and key in playlists, tempo-range and key-compatibility marks, SYNC with beat and bar alignment | SYNC brings two analysed tracks into step and they stay in step for a full minute; tracks compatible in key with the playing deck are marked |
+| 5 | **Key-lock** — stretcher path, look-ahead feeding, path switching, KEY switch and default setting | At +6 % a test tone keeps its frequency; a click track through the stretcher stays within 1 ms of its grid over 5 min; toggling KEY while playing makes no click; both decks stretching fit in the 256-frame budget with margin |
+| 6 | **Scratch by mouse/touchpad** — held/motor model, drag on waveform, nudge by scroll | Dragging is glitch-free forward and backward, with KEY on and off; release resumes cleanly |
+| 7 | **MIDI in** — port selection, hot-plug, MIDI-learn, KP3 preset, the two pad modes | Crossfade and scratch from the KP3; unplugging it mid-play changes nothing audible |
+| 8 | **MIDI clock** — clock thread, Start on ONE, master selection, offset, `clock-test` | Sampler follows tempo changes and stays on the bar for 10 min; measured jitter under 1 ms |
+| 9 | **Live-ready** — device-loss recovery, settings screen, key map, `.app` bundle, Linux build | A full rehearsal set without touching the terminal; `cargo build` passes on Linux and the 4-channel output works there |
+
+Milestones 0–2 give a usable player; 3–5 add the beat and tempo features; 6–8 add
+performance controls. Milestone 0 should happen with the M4, the mixer and the
+KP3 connected. Until then, the Soundflower 64-channel device already installed on
+this Mac stands in as a 4-channel output for routing tests.
+
+### Milestone 0 checklist
+
+Built and checked on this Mac:
+
+- [x] Workspace with `djane-analysis` (decoder) and `djane-cli`
+      (`devices`, `tone`, `play`, `midi-monitor`); 18 tests pass.
+- [x] The M4 is seen as a 4-output device (44.1 to 192 kHz) with one MIDI input
+      and one MIDI output.
+- [x] Tones and MP3 playback run on a chosen output pair without stream errors
+      (checked on the silent Soundflower device).
+- [x] MP3 decoding trims encoder delay (a one-second file decodes to exactly one
+      second) and matches ffmpeg's level reading. A 6-minute MP3 decodes in about
+      half a second here, so loading a track is close to instant.
+
+Confirmed by ear at the hardware (2026-12-21):
+
+- [x] `tone --device M4 --out 1/2` is heard on the main speakers, and the M4's
+      big knob changes its volume.
+- [x] `tone --device M4 --out 3/4` is heard in the headphones on the mixer, and
+      not on the main speakers. Turn that mixer channel down first: 3/4 is at
+      full level.
+- [x] **VERIFY** (section 6): turning the M4's big knob does not change the
+      level of the 3/4 tone.
+- [x] `play <some.mp3> --device M4 --out 1/2 --rate 44100` plays cleanly; note the
+      "stream errors" count at the end.
+
+Still open, waiting for the KP3 (`cargo run -p djane-cli -- …`):
+
+- [ ] `midi-monitor` prints CC 12 / 13 / 92 when the KP3's pad is touched
+      (KP3 MIDI OUT into the M4's MIDI IN).
+- [ ] **VERIFY** (section 2): with the KP3 on USB, a KP3 port shows up in
+      `devices`.
+
+### Milestone 1 checklist
+
+Built and checked on this Mac:
+
+- [x] `djane-engine`: two decks, speed control, 3-band EQ, levels, crossfader with
+      blend and cut curves, cue bus with cue/master mix, headroom, three routings,
+      meters and clip detection. 33 tests render it into memory, among them:
+      unity playback reaches the master bit for bit; play, pause, seek, load, EQ
+      kill and a slammed crossfader produce no clicks; a cued deck that is faded
+      out of the master is on outputs 3/4 at full level.
+- [x] `djane-audio` runs the engine on a real output stream at 256 frames.
+- [x] `djane-cli mix A.mp3 B.mp3`: both decks through the engine with a crossfader
+      sweep, no UI. On the silent Soundflower device: no stream errors, load
+      under 5 % of the time available.
+- [x] `djane`, the app: device and routing choice, two decks with overview
+      waveform, play/pause, CUE, load (button, drag and drop, or files on the
+      command line), pitch ±8 %, EQ with kill buttons, level and meters; mixer
+      strip with crossfader, curve, headroom, cue mix, master meters and clip
+      lamp. Window layout checked from a screenshot; the app starts and keeps
+      running.
+
+Confirmed by hand at the hardware (2026-12-21, `cargo run -p djane -- a.mp3 b.mp3`):
+
+- [x] Two tracks play at once on the main speakers; the crossfader blends them.
+- [x] Every control does what its label says: play/pause, click and drag in the
+      waveform, pitch, the three EQ bands and their kill buttons, level,
+      crossfader curve, headroom.
+- [x] Killing the low band on a playing deck removes its bass without a click.
+- [x] A deck with CUE on is heard in the headphones while crossfaded out of the
+      speakers; the cue/master slider blends the speakers' sound in.
+
+Still open:
+
+- [ ] 30 minutes of two decks playing on the M4: the status line shows no
+      dropouts.
+
+Not in this milestone, by design: beat grid and zoomed waveform (3), sync (4),
+key-lock (5), scratch (6), MIDI (7), remembered settings and key map (9).
+
+### Milestone 2 checklist
+
+Built and checked on this Mac:
+
+- [x] `djane-library`: finds MP3s under the music folder (hidden files and
+      folders skipped), reads tags, keeps an index so only new and changed files
+      are read again, searches without regard to case and accents, reads and
+      writes `.m3u8` playlists, keeps settings. 27 tests against a generated
+      music folder.
+- [x] Engine: an audition player that plays on the cue bus only (2 more tests).
+- [x] App: library panel with search between the two playlist panels; add to
+      playlist A or B; load, preview and remove per row; Load next and Auto;
+      open and save playlist files; the next entry of each playlist is decoded
+      ahead of time; playlists and the music folder are remembered.
+- [x] Tested without a mouse, by driving the panel with simulated keys: search
+      by typing, arrows, Enter and Shift+Enter add to the playlists; playlist
+      edits (add, insert, reorder, move across, remove) are written to disk and
+      are back after a restart.
+- [x] Layout checked from a screenshot; the app starts and keeps running.
+
+Confirmed by hand (2026-12-21; `cargo run -p djane`, then Folder… to choose the
+music folder):
+
+- [x] The first scan of the real music folder finishes and shows the tracks;
+      note roughly how long it takes and how many tracks there are.
+- [x] Typing finds tracks; the A and B buttons add them to the playlists.
+- [x] The headphone button on a row previews it in the headphones only; the
+      strip above the results stops it and moves through it.
+- [x] Load, double-click and Load next put playlist entries on the deck; with
+      Auto on, the next entry is loaded when a track has played to its end.
+- [x] Drag and drop: library rows onto a playlist or a deck; playlist rows to
+      reorder, onto the other playlist, onto a deck.
+- [x] After quitting and starting again, the playlists and the library are back.
+
+### Milestone 3 checklist
+
+Built and checked on this Mac:
+
+- [x] Tempo and beat grid: generated click tracks at four tempi and three sample
+      rates are measured within 0.05 BPM with the grid within 4 ms of the
+      clicks; the grid lands on kicks, not off-beat hats; a tempo change gives
+      two segments; a silent intro does not disturb the grid.
+- [x] ONE: found on a generated drum pattern that starts with a two-beat pickup.
+- [x] Key: generated chord progressions in all 24 keys are identified, also when
+      tuned a third of a semitone off, and with drums on top.
+- [x] Sidecars: written next to the track, reused without analysing again,
+      corrections kept through re-analysis and through a changed file, a
+      read-only folder falls back to the cache folder, a damaged sidecar is
+      replaced. An MP3 is analysed end to end (125 BPM, ONE, A minor).
+- [x] `djane-cli analyze <files or folders>` with `--dry-run`, `--afresh`,
+      `--limit`. A dry run over 40 real tracks: see section 7.
+- [x] App: tracks in the playlists are analysed in the background on a
+      low-priority thread and show tempo and key; a deck shows tempo and key
+      (following the pitch control) and a zoomed waveform with numbered beat
+      lines; grid tools and key list on each deck save to the sidecar.
+      Checked from a screenshot; the app starts and keeps running.
+
+Confirmed by hand (2026-12-21). The "1" was on the right beat for 5 tracks of 6.
+The ONE button had to be clicked slightly early: it acted when the mouse button
+was let go; fixed at the start of milestone 4 (it now acts on the press, and
+allows for the output delay).
+
+- [x] On a few tracks you know: is the tempo right, and do the beat lines in the
+      zoomed waveform sit on the kicks, at the start and near the end?
+- [x] How often is the "1" on the right beat? Does ONE fix it, and is the fix
+      still there after loading the track again?
+- [x] The grid tools do what they say: ◀ ▶ (with and without Shift), ½, ×2, ÷2,
+      Tap, beats per bar.
+- [x] The key list changes the key, and the change is still there after loading
+      the track again.
+- [x] Adding tracks to a playlist shows "analysing…" and then tempo and key;
+      playback does not stutter meanwhile.
+
+Still open, put off:
+
+- [ ] For tracks whose key you know: how often is the key right?
+
+Not in this milestone: tempo and key in the library list and the `bpm:` and
+`key:` search filters (4), applying the stored gain, `djane-cli sidecars`.
+
+### Milestone 4 checklist
+
+Built and checked on this Mac:
+
+- [x] Engine: beat grids per deck, SYNC and Hold. 13 tests render it into
+      memory: tempo matched exactly, bars lined up, the jump is the short way
+      and does not click, half and double tempo are matched as such, different
+      bar lengths are lined up beat to beat, two synced decks are within a
+      thousandth of a beat after a minute, a held deck follows speed and tempo
+      changes and starts in step.
+- [x] End to end: two generated drum tracks at 125 and 128 BPM are analysed,
+      synced, and their drum hits in the rendered audio fall within 4 ms of
+      each other (typical case).
+- [x] The ONE and Tap buttons act on the press (tested with a simulated mouse)
+      and allow for the output delay.
+- [x] Marks, filters and sorting: tested as logic and against the test library.
+- [x] Layout checked from a screenshot; the app starts and keeps running.
+
+Confirmed by hand (2026-12-21):
+
+- [x] SYNC on a playing deck: both tracks play in step at once, and stay so for
+      a minute or more. Try a pair whose grids you trust.
+- [x] Is "in step" also in step by ear, or does one deck sound slightly early or
+      late? (That would point at the grids, or at the grid's position on the
+      kick; ◀ ▶ on one deck and SYNC again should cure it.)
+- [x] Hold: the held deck follows when the other deck's pitch is moved, and
+      starts in step when Play is pressed.
+- [x] The ONE button now takes effect when pressed on the beat, without having
+      to be early. The beat lines cross the red playhead when the beat is heard.
+- [x] With a deck playing, tempi and keys that go with it turn green in the
+      playlists and the library.
+- [x] `bpm:120-128` and `key:8A` in the search field; Sort by tempo and Sort by
+      key in a playlist's File menu.
+- [x] Analyse all, on the real library: note how long it takes, and whether
+      playback is disturbed while it runs.
+
+Not in this milestone: key-lock (5), so a synced track still changes pitch with
+its tempo.
+
+### Milestone 5 checklist
+
+Built and checked on this Mac:
+
+- [x] A 440 Hz tone keeps its pitch within 1 Hz at +6, −6, +16 and −16 %, at
+      full level, while the playhead moves at the set speed; also for a track
+      at another sample rate than the device.
+- [x] A click track at +6 % stays within 1 ms of its place over five minutes.
+- [x] At original speed, key-lock passes the track through bit for bit.
+- [x] No click when KEY is switched while playing, when the pitch control is
+      moved away from zero and back, on pause, seek and play; full level from
+      the first moment after a jump.
+- [x] Both decks stretching fit in the 256-frame budget (figures in section 4);
+      no dropouts in a one-minute run on the silent test device.
+- [x] KEY button on each deck; the deck title and the green key marks no longer
+      shift the key when key-lock is on.
+
+Confirmed by ear on the M4 (2026-12-21); the highest load seen was 25 %.
+
+- [x] With KEY on, a pitched track sounds in its original key, and good enough:
+      listen for smeared drums, warbling on held notes, a hollow sound.
+      Try ±4 %, ±8 % and ±16 %.
+- [x] Compare `key_lock_quality = "high"` and `"light"` (edit `settings.toml`,
+      restart) on the same track.
+- [x] Switching KEY while a track plays, and moving the pitch control through
+      zero, are free of clicks and jumps.
+- [x] SYNC with KEY on: the decks are in step and each keeps its key.
+- [x] The status line shows no dropouts with both decks playing pitched with
+      KEY on; note the load figure.
+
+### Milestone 6 checklist
+
+Built and checked on this Mac:
+
+- [x] Under a hand moving at a steady speed (0.5×, 1×, 2×, backward 1× and
+      1.7×) the pitch is what that speed gives and steady: no cycle of a test
+      tone more than 2 % longer than another, with reports arriving sixty times
+      a second at uneven moments.
+- [x] Grabbing stops the record and letting go starts it again without a step
+      in the sound; quick strokes back and forth are smooth.
+- [x] Scratching a stopped deck sounds, and leaves it stopped. The ends of the
+      track stop the hand.
+- [x] With KEY on: an octave up at double speed under the hand, back in key
+      after release, no clicks either way.
+- [x] Nudge changes the tempo by the bend and goes away again; with KEY on it
+      leaves the pitch alone.
+- [x] Sync hold: a held deck is left to the hand and rejoins; a nudged held
+      deck stays where it was put.
+- [x] The mouse: a simulated press, drag (also off the waveform) and release are
+      seen as such; the drag maps to the right position.
+
+First try by hand (2026-12-21): one-finger scratching is good. Two things
+were wrong and have been changed: a synced deck was out of step after a
+scratch (it now goes back to where it would have been), and two-finger
+scrolling had no noticeable effect (it bent the speed by about 2 % for a
+fraction of a second; it now moves the deck by 2 ms per point scrolled).
+
+Open, needs a hand on the touchpad and ears:
+
+- [x] Press and drag on the zoomed waveform: the waveform follows the pointer,
+      and the sound follows without zipper noise, forward and backward, slowly
+      and fast.
+- [ ] Is the 40 ms between hand and sound acceptable? (It can be shortened at
+      the risk of roughness when the window draws slowly.)
+- [ ] Letting go resumes cleanly, on a playing deck and on a stopped one.
+- [ ] The same with KEY on and the pitch control away from zero.
+- [ ] After SYNC (with or without Hold), scratch a deck and let go: it is back
+      in step at once, without a click.
+- [ ] A deck that is not in step with the other carries on from where it was
+      let go.
+- [ ] Two-finger scrolling over the zoomed waveform nudges: direction and
+      strength feel right, the deck follows the fingers and stops when they
+      stop. On a stopped deck it moves the playhead. (The first version worked
+      but took long to catch up after letting go; reworked.)
+- [ ] With Hold on, a nudge stays where it is put.
+- [ ] Two fingers up and down over the zoomed waveform scratch: the record is
+      grabbed when the fingers start to move, follows them, is held while they
+      rest, and is let go when they lift. Does 4 ms per point feel right, and is
+      up the right way round?
+- [ ] A sideways stroke that wanders a little up or down stays a nudge, and the
+      other way round.
+
+### Testing
+
+- Engine: rendered offline in unit tests — unity-speed playback with flat EQ is
+  bit-exact, EQ band response and kill depth, crossfader curves, scratch follower,
+  routing table, key-lock pitch and timing.
+- Analysis: generated click tracks and drum patterns at known tempi, including a
+  tempo change and an offset ONE; generated chord progressions in known keys,
+  including one tuned away from 440 Hz. No copyrighted audio in the repository.
+- Generated audio only proves the analysis is wired correctly. How well tempo and
+  key detection do on real music is judged on your library, by spot-checking
+  tracks whose tempo and key you know.
+- MIDI clock: tick scheduling tested against a fake clock; real jitter measured by
+  loopback.
+- A 30-minute soak run (two decks, analysis running in the background) before
+  each milestone from 1 onward is called done.
+
+---
+
+## 12. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Two decks summed in the app, or a boosted EQ band, clip the master output | Automatic gain per track, master headroom trim, clip indicator |
+| Key detection is wrong on some tracks | Confidence shown; one click to correct, and corrections are protected in the sidecar; most misses are to a compatible key |
+| Key-lock costs too much CPU in the audio callback on this 2018 laptop | Measured in milestone 5: it fits, with the worst buffer at half the time available. The "light" setting halves that again |
+| Key-lock artefacts on drums at large tempo changes | KEY is per deck and one key press away; default range stays ±8 % |
+| The stretch wrapper crate is young (0.1.x) and needs libclang to build | It exposes what is needed; the C++ library is header-only, so a thin binding of our own is the fallback |
+| Beat detection is wrong on live drummers, rubato, sparse intros | Grid tools are first-class, edits are protected in the sidecar, confidence is shown so doubtful tracks are visible before a set |
+| Automatic ONE is wrong | Treated as a guess; one key press fixes it permanently |
+| MIDI clock jitter | Measured, with OS-scheduled sending as the fallback |
+| Scratch feels coarse over 7-bit MIDI | Damped follower; pad-width setting trades range for resolution |
+| Background analysis steals CPU during a set | Low priority, capped threads, "pause analysis" switch |
+| Memory with long tracks (a 60-min mix is about 1.2 GB decoded) | Store such tracks as 16-bit, or refuse scratch beyond a length limit and stream instead |
+
+---
+
+## 13. Decisions
+
+Settled:
+
+- Audio interface: MOTU M4, outputs routed through a mixer.
+- Default routing: "Master + cue" — master on out 1/2 with the M4's big knob as
+  main volume; cue on out 3/4 into the mixer, headphones on the mixer. The M4's
+  headphone socket is not used.
+- Controller: Korg KP3.
+- Key-lock: included, switchable per deck, on by default.
+- EQ: 3-band per deck, in the app.
+- Key detection: included, stored in the sidecar.
+- Sidecar files: hidden, `.Song.mp3.djane.json`.
+
+Assumed until said otherwise:
+
+- Key-lock uses the library's standard setting ("high"); "light" is a setting.

@@ -1,0 +1,1152 @@
+//! The lower half of the window: the library with its search field in the
+//! middle, and one playlist per deck on either side.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use djane_analysis::key::Key as MusicalKey;
+use djane_engine::DeckId;
+use djane_library::meta::file_stem;
+use djane_library::playlist::{self, EntryInfo, Playlist};
+use djane_library::scan::{Index, ScanProgress, scan};
+use djane_library::settings::{Paths, Settings};
+use djane_library::{Library, Query, TrackMeta};
+use eframe::egui::{
+    self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, Rect, RichText, Sense, Stroke,
+    pos2, vec2,
+};
+
+use crate::app::clock;
+
+const ROW_HEIGHT: f32 = 22.0;
+/// Colour of a tempo or key that goes with the deck that is playing.
+const FITS: Color32 = Color32::from_rgb(110, 210, 130);
+/// How often the playlists' files are checked for still being there.
+const MISSING_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Something the browser asks the rest of the app to do.
+pub enum Request {
+    /// Put a track on a deck.
+    Load { deck: DeckId, path: PathBuf },
+    /// Preview a track on the headphones; asking again for the track that is
+    /// already playing stops it.
+    Audition(PathBuf),
+    StopAudition,
+    SeekAudition(f64),
+    /// Measure tempo and key of every track in the library.
+    AnalyseAll,
+}
+
+/// The tempo and key of the deck that is playing, as they sound now: what
+/// other tracks are compared with.
+#[derive(Clone, Copy, Debug)]
+pub struct Reference {
+    pub bpm: f64,
+    pub key: Option<MusicalKey>,
+    /// How far a track may be sped up or slowed down to meet the tempo, in
+    /// percent.
+    pub range_percent: f64,
+}
+
+impl Reference {
+    /// Whether a track at `bpm` can be brought to this tempo within the
+    /// pitch range, as it is or at half or double time.
+    pub fn tempo_fits(&self, bpm: f64) -> bool {
+        if bpm <= 0.0 || self.bpm <= 0.0 {
+            return false;
+        }
+        let range = self.range_percent / 100.0;
+        [0.5, 1.0, 2.0].iter().any(|multiple| (self.bpm / (bpm * multiple) - 1.0).abs() <= range)
+    }
+
+    /// Whether a track in the key with this Camelot code mixes well with
+    /// what is playing: the same key, its relative major or minor, or one
+    /// step either way on the wheel.
+    pub fn key_fits(&self, camelot: &str) -> bool {
+        match (self.key, MusicalKey::from_camelot(camelot)) {
+            (Some(playing), Some(key)) => playing.is_compatible_with(&key),
+            _ => false,
+        }
+    }
+}
+
+/// What is being dragged with the mouse.
+#[derive(Clone, Debug)]
+pub enum DragItem {
+    /// A track from the library.
+    Track(PathBuf),
+    /// An entry of a playlist; `list` is the deck's index.
+    Entry { list: usize, index: usize },
+}
+
+/// The track being previewed, for the strip above the search results.
+pub struct AuditionView<'a> {
+    pub path: &'a Path,
+    pub name: &'a str,
+    pub duration_s: f64,
+    pub position_s: f64,
+}
+
+/// What is known about a track's tempo and key, for the playlist rows.
+pub enum TrackFacts {
+    Unknown,
+    /// Analysis is waiting or running.
+    Analysing,
+    Known { bpm: Option<f64>, key: Option<String> },
+}
+
+/// What the browser needs to know from the rest of the app each frame.
+pub struct View<'a> {
+    pub audition: Option<AuditionView<'a>>,
+    /// A track that is being decoded for previewing.
+    pub audition_loading: Option<&'a Path>,
+    /// Whether the output device has outputs 3/4 for the headphones.
+    pub cue_available: bool,
+    pub deck_colours: [Color32; 2],
+    /// Looks up a track's tempo and key.
+    pub facts: &'a dyn Fn(&Path) -> TrackFacts,
+    /// What is playing, if anything, for marking tracks that go with it.
+    pub reference: Option<Reference>,
+}
+
+pub struct PlaylistUi {
+    pub deck: DeckId,
+    pub list: Playlist,
+    /// Load the next entry when the deck's track has played to its end.
+    pub auto_load: bool,
+    file: PathBuf,
+    error: Option<String>,
+}
+
+struct ScanJob {
+    root: PathBuf,
+    progress: Arc<ScanProgress>,
+    result: Receiver<Vec<TrackMeta>>,
+}
+
+pub struct Browser {
+    paths: Paths,
+    settings: Settings,
+    /// A problem with settings or the library to show to the user.
+    notice: Option<String>,
+    library: Library,
+    scan: Option<ScanJob>,
+    query: String,
+    /// Indices into the library matching `query`.
+    results: Vec<usize>,
+    /// Whether `results` needs working out again: the library, the query,
+    /// or what is known about the tracks has changed.
+    results_stale: bool,
+    /// Set when the library has been replaced, until the app has taken note.
+    library_changed: bool,
+    /// Which row of `results` the keyboard is on.
+    selected: usize,
+    scroll_to_selected: bool,
+    pub playlists: [PlaylistUi; 2],
+    /// Playlist entries whose file is not there (a drive not plugged in, a
+    /// file moved away), as of the last check.
+    missing: HashSet<PathBuf>,
+    missing_checked: Option<Instant>,
+}
+
+/// A change to a playlist, collected while its rows are drawn and applied
+/// afterwards.
+enum Edit {
+    Remove(usize),
+    Drop { item: DragItem, before: usize },
+}
+
+impl Browser {
+    /// `music_folder` overrides the folder from the settings for this run.
+    pub fn new(paths: Paths, music_folder: Option<PathBuf>, ctx: &egui::Context) -> Browser {
+        let mut notice = None;
+        let mut settings = Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
+            notice = Some(format!("{e:#}"));
+            Settings::default()
+        });
+        if music_folder.is_some() {
+            settings.music_folder = music_folder;
+        }
+
+        let playlists = DeckId::ALL.map(|deck| {
+            let file = paths.playlist(deck.letter());
+            let (entries, error) = match playlist::read(&file) {
+                Ok(entries) => (entries, None),
+                Err(_) if !file.exists() => (Vec::new(), None),
+                Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+            };
+            PlaylistUi { deck, list: Playlist::from_entries(entries), auto_load: false, file, error }
+        });
+
+        let mut browser = Browser {
+            paths,
+            settings,
+            notice,
+            library: Library::default(),
+            scan: None,
+            query: String::new(),
+            results: Vec::new(),
+            results_stale: true,
+            library_changed: false,
+            selected: 0,
+            scroll_to_selected: false,
+            playlists,
+            missing: HashSet::new(),
+            missing_checked: None,
+        };
+
+        // Show what the last run found straight away, then look again.
+        if let Some(root) = browser.settings.music_folder.clone() {
+            let index = Index::load(&browser.paths.library_index());
+            if index.root == root {
+                browser.set_library(Library::new(root.clone(), index.tracks));
+            }
+            browser.start_scan(root, ctx);
+        }
+        browser
+    }
+
+    fn set_library(&mut self, library: Library) {
+        self.library = library;
+        self.library_changed = true;
+        self.results_stale = true;
+    }
+
+    /// Whether the library has been replaced since this was last asked.
+    pub fn take_library_changed(&mut self) -> bool {
+        std::mem::take(&mut self.library_changed)
+    }
+
+    /// Paths of all tracks in the library.
+    pub fn library_paths(&self) -> Vec<PathBuf> {
+        self.library.tracks().iter().map(|t| t.path.clone()).collect()
+    }
+
+    /// Note that tempo or key of some track has become known or changed, so
+    /// that a search filtering on them is worked out again.
+    pub fn mark_facts_changed(&mut self) {
+        self.results_stale = true;
+    }
+
+    /// Work out the search results: the words of the query against the
+    /// library, then its `bpm:` and `key:` filters against what is known
+    /// about each track.
+    fn run_search(&mut self, facts: &dyn Fn(&Path) -> TrackFacts) {
+        let query = Query::parse(&self.query);
+        let mut results = self.library.search(&query.words);
+        if query.has_filters() {
+            results.retain(|&index| {
+                let Some(track) = self.library.get(index) else {
+                    return false;
+                };
+                match facts(&track.path) {
+                    TrackFacts::Known { bpm, key } => query.accepts(bpm, key.as_deref()),
+                    _ => query.accepts(None, None),
+                }
+            });
+        }
+        self.results = results;
+        self.results_stale = false;
+        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+    }
+
+    fn start_scan(&mut self, root: PathBuf, ctx: &egui::Context) {
+        let progress = Arc::new(ScanProgress::default());
+        let (tx, rx) = channel();
+        let known: Vec<TrackMeta> =
+            if self.library.root() == root { self.library.tracks().to_vec() } else { Vec::new() };
+        let (thread_root, thread_progress, ctx) = (root.clone(), progress.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let tracks = scan(&thread_root, &known, &thread_progress);
+            let _ = tx.send(tracks);
+            ctx.request_repaint();
+        });
+        self.scan = Some(ScanJob { root, progress, result: rx });
+    }
+
+    /// Housekeeping: call once per frame.
+    pub fn poll(&mut self) {
+        if self.missing_checked.is_none_or(|at| at.elapsed() >= MISSING_CHECK_EVERY) {
+            self.missing_checked = Some(Instant::now());
+            self.missing = self
+                .playlists
+                .iter()
+                .flat_map(|p| p.list.entries())
+                .filter(|path| !path.exists())
+                .cloned()
+                .collect();
+        }
+
+        // Take in the result of a finished scan.
+        let Some(job) = &self.scan else {
+            return;
+        };
+        let Ok(tracks) = job.result.try_recv() else {
+            return;
+        };
+        let root = job.root.clone();
+        self.scan = None;
+        let index = Index { root: root.clone(), tracks };
+        if let Err(e) = index.save(&self.paths.library_index()) {
+            self.notice = Some(format!("{e:#}"));
+        }
+        self.set_library(Library::new(root, index.tracks));
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    fn choose_folder(&mut self, ctx: &egui::Context) {
+        let Some(folder) = rfd::FileDialog::new().set_title("Music folder").pick_folder() else {
+            return;
+        };
+        self.settings.music_folder = Some(folder.clone());
+        match self.settings.save(&self.paths.settings_file()) {
+            Ok(()) => self.notice = None,
+            Err(e) => self.notice = Some(format!("{e:#}")),
+        }
+        self.set_library(Library::default());
+        self.start_scan(folder, ctx);
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// A track's name for display: from the library when it is known there.
+    pub fn name_of(&self, path: &Path) -> String {
+        self.library.by_path(path).map(|m| m.display_name()).unwrap_or_else(|| file_stem(path))
+    }
+
+    fn duration_of(&self, path: &Path) -> Option<f32> {
+        self.library.by_path(path).map(|m| m.duration_s).filter(|d| *d > 0.0)
+    }
+
+    /// The path a dragged item stands for.
+    pub fn path_of(&self, item: &DragItem) -> Option<PathBuf> {
+        match item {
+            DragItem::Track(path) => Some(path.clone()),
+            DragItem::Entry { list, index } => {
+                self.playlists.get(*list)?.list.entries().get(*index).cloned()
+            }
+        }
+    }
+
+    /// Note that a dragged item was put on a deck: if it is an entry of that
+    /// deck's own playlist, it becomes the playlist's current entry.
+    pub fn mark_loaded(&mut self, deck: DeckId, item: &DragItem) {
+        if let DragItem::Entry { list, index } = item
+            && *list == deck.index()
+        {
+            self.playlists[*list].list.set_current(Some(*index));
+        }
+    }
+
+    /// Move a deck's playlist on to its next entry and return that entry.
+    pub fn advance(&mut self, deck: DeckId) -> Option<PathBuf> {
+        let list = &mut self.playlists[deck.index()].list;
+        let next = list.next_index()?;
+        list.set_current(Some(next));
+        Some(list.entries()[next].clone())
+    }
+
+    fn save_playlist(&mut self, index: usize) {
+        let file = self.playlists[index].file.clone();
+        self.playlists[index].error = self.write_playlist(index, &file).err();
+    }
+
+    fn write_playlist(&self, index: usize, file: &Path) -> Result<(), String> {
+        playlist::write(file, self.playlists[index].list.entries(), |path| {
+            let meta = self.library.by_path(path)?;
+            Some(EntryInfo { duration_s: meta.duration_s, name: meta.display_name() })
+        })
+        .map_err(|e| format!("{e:#}"))
+    }
+
+    fn add_to_playlist(&mut self, index: usize, path: PathBuf) {
+        self.playlists[index].list.push(path);
+        self.save_playlist(index);
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, view: &View) -> Vec<Request> {
+        if self.results_stale {
+            self.run_search(view.facts);
+        }
+        let mut requests = Vec::new();
+        let spacing = ui.spacing().item_spacing.x;
+        let (width, height) = (ui.available_width(), ui.available_height());
+        let side = ((width - 2.0 * spacing) * 0.29).floor();
+        let middle = width - 2.0 * side - 2.0 * spacing;
+
+        ui.horizontal_top(|ui| {
+            let column = Layout::top_down(Align::Min);
+            ui.allocate_ui_with_layout(vec2(side, height), column, |ui| {
+                self.playlist_panel(ui, 0, view, &mut requests);
+            });
+            ui.allocate_ui_with_layout(vec2(middle, height), column, |ui| {
+                self.library_panel(ui, view, &mut requests);
+            });
+            ui.allocate_ui_with_layout(vec2(side, height), column, |ui| {
+                self.playlist_panel(ui, 1, view, &mut requests);
+            });
+        });
+
+        self.drag_label(ui.ctx());
+        requests
+    }
+
+    /// While something is being dragged, show its name next to the pointer.
+    fn drag_label(&self, ctx: &egui::Context) {
+        let Some(item) = egui::DragAndDrop::payload::<DragItem>(ctx) else {
+            return;
+        };
+        let (Some(path), Some(pointer)) = (self.path_of(&item), ctx.pointer_latest_pos()) else {
+            return;
+        };
+        egui::Area::new(egui::Id::new("drag-label"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pointer + vec2(14.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(self.name_of(&path)));
+            });
+    }
+
+    fn library_panel(&mut self, ui: &mut egui::Ui, view: &View, requests: &mut Vec<Request>) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(ui.available_height());
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Library").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Folder…").on_hover_text("Choose the music folder").clicked() {
+                        self.choose_folder(ui.ctx());
+                    }
+                    let can_rescan = self.settings.music_folder.is_some() && self.scan.is_none();
+                    if ui
+                        .add_enabled(can_rescan, egui::Button::new("Rescan"))
+                        .on_hover_text("Look for new and changed files")
+                        .clicked()
+                        && let Some(root) = self.settings.music_folder.clone()
+                    {
+                        self.start_scan(root, ui.ctx());
+                    }
+                    ui.weak(format!("{} of {}", self.results.len(), self.library.len()));
+                    if ui
+                        .add_enabled(!self.library.is_empty(), egui::Button::new("Analyse all"))
+                        .on_hover_text(
+                            "Measure tempo and key of every track in the library, in the \
+                             background. This writes a small hidden file next to each track \
+                             and can take a while: about a second per track.",
+                        )
+                        .clicked()
+                    {
+                        requests.push(Request::AnalyseAll);
+                    }
+
+                    self.search_field(ui, view);
+                });
+            });
+
+            self.library_status(ui);
+            self.audition_strip(ui, view, requests);
+            ui.separator();
+            self.result_rows(ui, view, requests);
+        });
+    }
+
+    fn search_field(&mut self, ui: &mut egui::Ui, view: &View) {
+        let field = egui::TextEdit::singleline(&mut self.query)
+            .hint_text("Search…  also bpm:120-128  key:8A  (⌘F)")
+            .desired_width(ui.available_width());
+        let response = ui.add(field);
+
+        let find = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+        if ui.input_mut(|i| i.consume_shortcut(&find)) {
+            response.request_focus();
+        }
+        if response.changed() {
+            self.selected = 0;
+            self.scroll_to_selected = true;
+            self.run_search(view.facts);
+        }
+
+        // With the cursor in the field: arrows move through the results,
+        // Enter adds the selected track to playlist A, Shift+Enter to B.
+        let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if entered {
+            let deck = if ui.input(|i| i.modifiers.shift) { 1 } else { 0 };
+            if let Some(path) = self.selected_path() {
+                self.add_to_playlist(deck, path);
+            }
+            response.request_focus();
+        }
+        if response.has_focus() && !self.results.is_empty() {
+            let last = self.results.len() - 1;
+            if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                self.selected = (self.selected + 1).min(last);
+                self.scroll_to_selected = true;
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                self.selected = self.selected.saturating_sub(1);
+                self.scroll_to_selected = true;
+            }
+        }
+    }
+
+    fn selected_path(&self) -> Option<PathBuf> {
+        let index = *self.results.get(self.selected)?;
+        Some(self.library.get(index)?.path.clone())
+    }
+
+    fn library_status(&mut self, ui: &mut egui::Ui) {
+        if let Some(message) = &self.notice {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        if self.settings.music_folder.is_none() {
+            ui.label("No music folder yet. Press Folder… to choose the folder your music is in.");
+        } else if let Some(job) = &self.scan {
+            let total = job.progress.total.load(Ordering::Relaxed);
+            let done = job.progress.done.load(Ordering::Relaxed);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if total == 0 {
+                    ui.label("Looking for audio files…");
+                } else {
+                    ui.label(format!("Reading tags: {done} of {total}"));
+                }
+            });
+        } else if self.library.is_empty() {
+            ui.label("No MP3 files found in the music folder.");
+        }
+    }
+
+    fn audition_strip(&mut self, ui: &mut egui::Ui, view: &View, requests: &mut Vec<Request>) {
+        if view.audition.is_none() && view.audition_loading.is_none() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("🎧");
+            if let Some(path) = view.audition_loading {
+                ui.spinner();
+                ui.label(format!("Loading {}…", self.name_of(path)));
+            } else if let Some(audition) = &view.audition {
+                if ui.button("Stop").clicked() {
+                    requests.push(Request::StopAudition);
+                }
+                ui.monospace(format!(
+                    "{} / {}",
+                    clock(audition.position_s),
+                    clock(audition.duration_s)
+                ));
+                let mut position = audition.position_s;
+                ui.spacing_mut().slider_width = (ui.available_width() * 0.35).max(60.0);
+                let slider =
+                    egui::Slider::new(&mut position, 0.0..=audition.duration_s).show_value(false);
+                if ui.add(slider).on_hover_text("Move through the track").changed() {
+                    requests.push(Request::SeekAudition(position));
+                }
+                ui.add(egui::Label::new(audition.name).truncate());
+            }
+        });
+        if !view.cue_available {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Previews play on outputs 3/4, which this device or routing does not have.",
+            );
+        }
+    }
+
+    fn result_rows(&mut self, ui: &mut egui::Ui, view: &View, requests: &mut Vec<Request>) {
+        let row_pitch = ROW_HEIGHT + ui.spacing().item_spacing.y;
+        let mut area =
+            egui::ScrollArea::vertical().id_salt("library-rows").auto_shrink([false, false]);
+        if std::mem::take(&mut self.scroll_to_selected) {
+            // Keep the selected row a few rows below the top.
+            let offset = (self.selected as f32 - 3.0).max(0.0) * row_pitch;
+            area = area.vertical_scroll_offset(offset);
+        }
+
+        let mut add: Option<(usize, PathBuf)> = None;
+        let mut select: Option<usize> = None;
+        area.show_rows(ui, ROW_HEIGHT, self.results.len(), |ui, rows| {
+            for row in rows {
+                let Some(meta) = self.library.get(self.results[row]) else {
+                    continue;
+                };
+                let previewing = view.audition.as_ref().is_some_and(|a| a.path == meta.path);
+                let background = reserve_background(ui);
+                let inner = row_layout(ui, |ui| {
+                    for (deck, letter) in [(1usize, "B"), (0, "A")] {
+                        let button = egui::Button::new(
+                            RichText::new(letter).strong().color(view.deck_colours[deck]),
+                        )
+                        .small();
+                        if ui
+                            .add(button)
+                            .on_hover_text(format!("Add to playlist {letter}"))
+                            .clicked()
+                        {
+                            add = Some((deck, meta.path.clone()));
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("🎧").small().selected(previewing))
+                        .on_hover_text("Preview on the headphones")
+                        .clicked()
+                    {
+                        requests.push(Request::Audition(meta.path.clone()));
+                    }
+                    ui.weak(short_clock(meta.duration_s));
+                    facts_labels(ui, (view.facts)(&meta.path), view.reference.as_ref());
+                    name_label(ui, RichText::new(meta.display_name()))
+                });
+                if inner.inner.clicked() {
+                    select = Some(row);
+                }
+                inner.inner.dnd_set_drag_payload(DragItem::Track(meta.path.clone()));
+                if row == self.selected {
+                    fill_background(ui, background, inner.response.rect, ui.visuals().selection.bg_fill);
+                }
+            }
+        });
+
+        if let Some(row) = select {
+            self.selected = row;
+        }
+        if let Some((deck, path)) = add {
+            self.add_to_playlist(deck, path);
+        }
+    }
+
+    fn playlist_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        view: &View,
+        requests: &mut Vec<Request>,
+    ) {
+        let deck = self.playlists[index].deck;
+        let colour = view.deck_colours[index];
+        let mut edits: Vec<Edit> = Vec::new();
+
+        let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(ui.available_height());
+
+            ui.horizontal(|ui| {
+                let title = format!("Playlist {}", deck.letter());
+                ui.label(RichText::new(title).strong().color(colour));
+                ui.weak(format!("{}", self.playlists[index].list.len()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.playlist_menu(ui, index, view);
+                    let has_next = self.playlists[index].list.next_index().is_some();
+                    if ui
+                        .add_enabled(has_next, egui::Button::new("Load next"))
+                        .on_hover_text(format!("Put the next entry on deck {}", deck.letter()))
+                        .clicked()
+                        && let Some(path) = self.advance(deck)
+                    {
+                        requests.push(Request::Load { deck, path });
+                    }
+                    ui.checkbox(&mut self.playlists[index].auto_load, "Auto").on_hover_text(
+                        "When the deck's track has played to its end, load the next entry \
+                         (it does not start by itself)",
+                    );
+                });
+            });
+            if let Some(message) = &self.playlists[index].error {
+                ui.colored_label(ui.visuals().error_fg_color, message);
+            }
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt(("playlist-rows", index))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.playlists[index].list.is_empty() {
+                        ui.weak("Empty. Add tracks from the library with the A and B buttons, or drag them here.");
+                    }
+                    self.playlist_rows(ui, index, view, requests, &mut edits);
+                });
+        });
+
+        // A drop that no row took lands at the end of the list.
+        if let Some(item) = frame.response.dnd_release_payload::<DragItem>() {
+            let before = self.playlists[index].list.len();
+            edits.push(Edit::Drop { item: (*item).clone(), before });
+        }
+        self.apply_edits(index, edits);
+    }
+
+    fn playlist_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        view: &View,
+        requests: &mut Vec<Request>,
+        edits: &mut Vec<Edit>,
+    ) {
+        let deck = self.playlists[index].deck;
+        let colour = view.deck_colours[index];
+        let current = self.playlists[index].list.current();
+        let next = self.playlists[index].list.next_index();
+        let mut load: Option<usize> = None;
+
+        for (row, path) in self.playlists[index].list.entries().iter().enumerate() {
+            let previewing = view.audition.as_ref().is_some_and(|a| a.path == path.as_path());
+            let background = reserve_background(ui);
+            let inner = row_layout(ui, |ui| {
+                if ui.add(egui::Button::new("×").small()).on_hover_text("Remove from the playlist").clicked() {
+                    edits.push(Edit::Remove(row));
+                }
+                if ui
+                    .add(egui::Button::new("🎧").small().selected(previewing))
+                    .on_hover_text("Preview on the headphones")
+                    .clicked()
+                {
+                    requests.push(Request::Audition(path.clone()));
+                }
+                if ui
+                    .add(egui::Button::new("Load").small())
+                    .on_hover_text(format!("Put on deck {}", deck.letter()))
+                    .clicked()
+                {
+                    load = Some(row);
+                }
+                ui.weak(self.duration_of(path).map(short_clock).unwrap_or_default());
+                facts_labels(ui, (view.facts)(path), view.reference.as_ref());
+
+                let mut name = RichText::new(format!("{}  {}", row + 1, self.name_of(path)));
+                if current == Some(row) {
+                    name = name.strong().color(colour);
+                } else if self.missing.contains(path) {
+                    name = name.strikethrough().weak();
+                }
+                name_label(ui, name)
+            });
+
+            let label = inner.inner;
+            if label.double_clicked() {
+                load = Some(row);
+            }
+            label.dnd_set_drag_payload(DragItem::Entry { list: index, index: row });
+            if current == Some(row) {
+                label.on_hover_text(format!("On deck {}", deck.letter()));
+            } else if next == Some(row) {
+                label.on_hover_text("Next");
+            }
+
+            let rect = inner.response.rect;
+            if next == Some(row) {
+                fill_background(ui, background, rect, colour.gamma_multiply(0.18));
+            }
+
+            // Dropping onto a row inserts before it.
+            let drop = ui.interact(rect, ui.id().with(("playlist-drop", index, row)), Sense::hover());
+            if drop.dnd_hover_payload::<DragItem>().is_some() {
+                ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(2.0, colour));
+            }
+            if let Some(item) = drop.dnd_release_payload::<DragItem>() {
+                edits.push(Edit::Drop { item: (*item).clone(), before: row });
+            }
+        }
+
+        if let Some(row) = load {
+            let list = &mut self.playlists[index].list;
+            list.set_current(Some(row));
+            requests.push(Request::Load { deck, path: list.entries()[row].clone() });
+        }
+    }
+
+    fn apply_edits(&mut self, index: usize, edits: Vec<Edit>) {
+        for edit in edits {
+            match edit {
+                Edit::Remove(row) => {
+                    self.playlists[index].list.remove(row);
+                }
+                Edit::Drop { item: DragItem::Track(path), before } => {
+                    self.playlists[index].list.insert(before, path);
+                }
+                Edit::Drop { item: DragItem::Entry { list, index: from }, before } => {
+                    if list == index {
+                        self.playlists[index].list.move_before(from, before);
+                    } else if let Some(path) = self.playlists[list].list.remove(from) {
+                        // From the other deck's playlist: it moves over.
+                        self.playlists[index].list.insert(before, path);
+                        self.save_playlist(list);
+                    }
+                }
+            }
+            self.save_playlist(index);
+        }
+    }
+
+    fn playlist_menu(&mut self, ui: &mut egui::Ui, index: usize, view: &View) {
+        ui.menu_button("File", |ui| {
+            let empty = self.playlists[index].list.is_empty();
+            if ui.add_enabled(!empty, egui::Button::new("Sort by tempo")).clicked() {
+                // Slowest first; tracks without a measured tempo go last.
+                self.playlists[index].list.sort_by_key(|path| match (view.facts)(path) {
+                    TrackFacts::Known { bpm: Some(bpm), .. } => (0, (bpm * 100.0) as u64),
+                    _ => (1, 0),
+                });
+                self.save_playlist(index);
+                ui.close();
+            }
+            if ui.add_enabled(!empty, egui::Button::new("Sort by key")).clicked() {
+                // Round the wheel: 1A, 1B, 2A, …; unknown keys go last.
+                self.playlists[index].list.sort_by_key(|path| {
+                    let key = match (view.facts)(path) {
+                        TrackFacts::Known { key: Some(code), .. } => MusicalKey::from_camelot(&code),
+                        _ => None,
+                    };
+                    key.map_or((99, false), |k| (k.camelot_number(), !k.minor))
+                });
+                self.save_playlist(index);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Open…").clicked() {
+                if let Some(file) =
+                    rfd::FileDialog::new().add_filter("Playlist", &["m3u8", "m3u"]).pick_file()
+                {
+                    match playlist::read(&file) {
+                        Ok(entries) => {
+                            self.playlists[index].list = Playlist::from_entries(entries);
+                            self.save_playlist(index);
+                        }
+                        Err(e) => self.playlists[index].error = Some(format!("{e:#}")),
+                    }
+                }
+                ui.close();
+            }
+            if ui.button("Save a copy as…").clicked() {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Playlist", &["m3u8", "m3u"])
+                    .set_file_name(format!("playlist-{}.m3u8", self.playlists[index].deck.letter()))
+                    .save_file()
+                {
+                    self.playlists[index].error = self.write_playlist(index, &file).err();
+                }
+                ui.close();
+            }
+            if ui.add_enabled(!empty, egui::Button::new("Clear")).clicked() {
+                self.playlists[index].list.clear();
+                self.save_playlist(index);
+                ui.close();
+            }
+        });
+    }
+}
+
+/// One list row: fixed height, laid out from the right, so that the buttons
+/// keep their place and the name takes what is left.
+fn row_layout<R>(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let size = vec2(ui.available_width(), ROW_HEIGHT);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), contents)
+}
+
+/// The name in a row: fills the remaining width, cut short with an ellipsis
+/// if needed, and reacts to clicks and drags.
+fn name_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        let label =
+            egui::Label::new(text).truncate().selectable(false).sense(Sense::click_and_drag());
+        let response = ui.add(label);
+        // Let the whole remaining width react, not just the text.
+        let rest = ui.available_rect_before_wrap();
+        response.union(ui.interact(rest, response.id.with("rest"), Sense::click_and_drag()))
+    })
+    .inner
+}
+
+/// Tempo and key of a row, coloured where they go with what is playing.
+/// The row is laid out from the right, so the key comes first.
+fn facts_labels(ui: &mut egui::Ui, facts: TrackFacts, reference: Option<&Reference>) {
+    match facts {
+        TrackFacts::Analysing => {
+            ui.weak(RichText::new("analysing…").italics());
+        }
+        TrackFacts::Known { bpm, key } => {
+            if let Some(key) = key {
+                let fits = reference.is_some_and(|r| r.key_fits(&key));
+                let text = RichText::new(key);
+                ui.label(if fits { text.color(FITS) } else { text });
+            }
+            if let Some(bpm) = bpm {
+                let fits = reference.is_some_and(|r| r.tempo_fits(bpm));
+                let text = RichText::new(format!("{bpm:.1}"));
+                ui.label(if fits { text.color(FITS) } else { text });
+            }
+        }
+        TrackFacts::Unknown => {}
+    }
+}
+
+/// Reserve a place in the paint order for a row's background, to be filled
+/// in once the row's size is known.
+fn reserve_background(ui: &egui::Ui) -> egui::layers::ShapeIdx {
+    ui.painter().add(egui::Shape::Noop)
+}
+
+fn fill_background(ui: &egui::Ui, slot: egui::layers::ShapeIdx, rect: Rect, colour: Color32) {
+    let rect = Rect::from_min_max(pos2(rect.left() - 2.0, rect.top()), rect.max);
+    ui.painter().set(slot, egui::Shape::rect_filled(rect, 3.0, colour));
+}
+
+/// Seconds as `m:ss`; empty when the length is unknown.
+fn short_clock(seconds: f32) -> String {
+    if seconds <= 0.0 {
+        return String::new();
+    }
+    let whole = seconds.round() as u64;
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// The generated music folder of the library crate's tests.
+    fn music() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../djane-library/tests/fixtures/music")
+    }
+
+    fn track(name: &str) -> PathBuf {
+        music().join(name)
+    }
+
+    /// A browser with its files in a fresh folder, its first scan finished.
+    fn browser(data: &str) -> (Browser, egui::Context, Paths) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/tests").join(data);
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::all_in(&dir);
+        let ctx = egui::Context::default();
+        let mut browser = Browser::new(paths.clone(), Some(music()), &ctx);
+        finish_scan(&mut browser);
+        (browser, ctx, paths)
+    }
+
+    fn finish_scan(browser: &mut Browser) {
+        let started = Instant::now();
+        while browser.is_scanning() {
+            assert!(started.elapsed() < Duration::from_secs(20), "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+            browser.poll();
+        }
+    }
+
+    fn names(browser: &Browser, list: usize) -> Vec<String> {
+        browser.playlists[list].list.entries().iter().map(|p| browser.name_of(p)).collect()
+    }
+
+    /// Draw one frame of the browser with the given input events.
+    fn frame(
+        ctx: &egui::Context,
+        browser: &mut Browser,
+        modifiers: Modifiers,
+        events: Vec<egui::Event>,
+    ) -> Vec<Request> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 420.0))),
+            focused: true,
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let view = View {
+            audition: None,
+            audition_loading: None,
+            cue_available: true,
+            deck_colours: [Color32::LIGHT_BLUE, Color32::GOLD],
+            facts: &|_| TrackFacts::Unknown,
+            reference: None,
+        };
+        let mut requests = Vec::new();
+        let _ = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| requests.extend(browser.ui(ui, &view)));
+        });
+        requests
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn playlist_edits_are_saved_and_survive_a_restart() {
+        let (mut b, ctx, paths) = browser("edits");
+        assert_eq!(b.library.len(), 3);
+
+        b.add_to_playlist(0, track("new-order-blue-monday.mp3"));
+        b.add_to_playlist(0, track("Sub Folder/track02.mp3"));
+        assert_eq!(names(&b, 0), ["New Order – Blue Monday", "Beyoncé – Déjà Vu"]);
+
+        // A library track dropped onto the first row goes in front of it.
+        let dropped = DragItem::Track(track("Sub Folder/untagged file.MP3"));
+        b.apply_edits(0, vec![Edit::Drop { item: dropped, before: 0 }]);
+        assert_eq!(names(&b, 0), ["untagged file", "New Order – Blue Monday", "Beyoncé – Déjà Vu"]);
+
+        // The last entry dragged to the top.
+        let moved = DragItem::Entry { list: 0, index: 2 };
+        b.apply_edits(0, vec![Edit::Drop { item: moved, before: 0 }]);
+        assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu", "untagged file", "New Order – Blue Monday"]);
+
+        // An entry dragged to the other deck's playlist moves over.
+        let across = DragItem::Entry { list: 0, index: 0 };
+        b.apply_edits(1, vec![Edit::Drop { item: across, before: 0 }]);
+        assert_eq!(names(&b, 0), ["untagged file", "New Order – Blue Monday"]);
+        assert_eq!(names(&b, 1), ["Beyoncé – Déjà Vu"]);
+
+        // Both files on disk match, with names and lengths for other players.
+        assert_eq!(playlist::read(&paths.playlist("a")).unwrap(), b.playlists[0].list.entries());
+        assert_eq!(playlist::read(&paths.playlist("b")).unwrap(), b.playlists[1].list.entries());
+        let text = std::fs::read_to_string(paths.playlist("b")).unwrap();
+        assert!(text.contains("#EXTINF:3,Beyoncé – Déjà Vu"), "{text}");
+
+        // A new start finds the playlists again, and shows the library from
+        // its index before the new scan has finished.
+        let mut again = Browser::new(paths.clone(), Some(music()), &ctx);
+        assert_eq!(again.library.len(), 3);
+        assert_eq!(names(&again, 0), ["untagged file", "New Order – Blue Monday"]);
+        assert_eq!(names(&again, 1), ["Beyoncé – Déjà Vu"]);
+        finish_scan(&mut again);
+
+        again.apply_edits(0, vec![Edit::Remove(0)]);
+        assert_eq!(playlist::read(&paths.playlist("a")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn advancing_walks_through_the_playlist() {
+        let (mut b, _ctx, _paths) = browser("advance");
+        b.add_to_playlist(1, track("new-order-blue-monday.mp3"));
+        b.add_to_playlist(1, track("Sub Folder/track02.mp3"));
+
+        assert_eq!(b.advance(DeckId::B), Some(track("new-order-blue-monday.mp3")));
+        assert_eq!(b.playlists[1].list.current(), Some(0));
+        assert_eq!(b.advance(DeckId::B), Some(track("Sub Folder/track02.mp3")));
+        assert_eq!(b.advance(DeckId::B), None);
+        assert_eq!(b.advance(DeckId::A), None, "deck A's playlist is empty");
+
+        // An entry of deck B's playlist dragged onto deck B becomes current;
+        // dragged onto deck A it does not touch either marker.
+        let entry = DragItem::Entry { list: 1, index: 0 };
+        assert_eq!(b.path_of(&entry), Some(track("new-order-blue-monday.mp3")));
+        b.mark_loaded(DeckId::A, &entry);
+        assert_eq!(b.playlists[1].list.current(), Some(1));
+        b.mark_loaded(DeckId::B, &entry);
+        assert_eq!(b.playlists[1].list.current(), Some(0));
+    }
+
+    #[test]
+    fn search_and_add_from_the_keyboard() {
+        let (mut b, ctx, paths) = browser("keyboard");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+
+        // ⌘F puts the cursor in the search field; typing narrows the list.
+        frame(&ctx, &mut b, Modifiers::COMMAND, vec![key(Key::F, Modifiers::COMMAND)]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![egui::Event::Text("DEJA beyonce".into())]);
+        assert_eq!(b.query, "DEJA beyonce");
+        assert_eq!(b.results.len(), 1);
+
+        // Enter adds the selected track to playlist A, Shift+Enter to B.
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu"]);
+        frame(&ctx, &mut b, Modifiers::SHIFT, vec![key(Key::Enter, Modifiers::SHIFT)]);
+        assert_eq!(names(&b, 1), ["Beyoncé – Déjà Vu"]);
+        assert_eq!(names(&b, 0).len(), 1);
+        assert_eq!(playlist::read(&paths.playlist("b")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn arrow_keys_move_through_the_results() {
+        let (mut b, ctx, _paths) = browser("arrows");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        frame(&ctx, &mut b, Modifiers::COMMAND, vec![key(Key::F, Modifiers::COMMAND)]);
+        // The frame in which the ⌘ and F keys come back up. (The field keeps
+        // the arrow keys to itself only from its second focused frame on.)
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        assert_eq!((b.results.len(), b.selected), (3, 0));
+
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(b.selected, 2, "stops at the last row");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(b.selected, 1);
+
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu"]);
+    }
+
+    #[test]
+    fn tracks_that_go_with_the_playing_deck() {
+        let playing = Reference {
+            bpm: 126.0,
+            key: MusicalKey::from_camelot("8A"),
+            range_percent: 8.0,
+        };
+        // Tempo: within 8 %, as it is or at half or double time.
+        assert!(playing.tempo_fits(126.0));
+        assert!(playing.tempo_fits(120.0) && playing.tempo_fits(135.0));
+        assert!(!playing.tempo_fits(115.0) && !playing.tempo_fits(140.0));
+        assert!(playing.tempo_fits(63.0) && playing.tempo_fits(250.0));
+        assert!(!playing.tempo_fits(90.0) && !playing.tempo_fits(0.0));
+        // Key: the same, the relative major, or a step round the wheel.
+        for code in ["8A", "8B", "7A", "9A"] {
+            assert!(playing.key_fits(code), "{code}");
+        }
+        for code in ["10A", "9B", "3A", "nonsense"] {
+            assert!(!playing.key_fits(code), "{code}");
+        }
+        let no_key = Reference { key: None, ..playing };
+        assert!(!no_key.key_fits("8A"));
+    }
+
+    #[test]
+    fn search_filters_use_what_is_known_about_the_tracks() {
+        let (mut b, ctx, _paths) = browser("filters");
+        // Pretend analysis knows two of the three tracks.
+        let facts = |path: &Path| {
+            if path.ends_with("new-order-blue-monday.mp3") {
+                TrackFacts::Known { bpm: Some(130.0), key: Some("7A".into()) }
+            } else if path.ends_with("track02.mp3") {
+                TrackFacts::Known { bpm: Some(106.0), key: Some("8A".into()) }
+            } else {
+                TrackFacts::Unknown
+            }
+        };
+        let found = |b: &mut Browser, query: &str| -> Vec<String> {
+            b.query = query.into();
+            b.run_search(&facts);
+            b.results.iter().map(|&i| b.library.get(i).unwrap().display_name()).collect()
+        };
+        assert_eq!(found(&mut b, "bpm:125-135"), ["New Order – Blue Monday"]);
+        assert_eq!(found(&mut b, "key:8a"), ["Beyoncé – Déjà Vu"]);
+        assert_eq!(found(&mut b, "key:7A,8A").len(), 2);
+        assert_eq!(found(&mut b, "blue bpm:100-110"), [] as [&str; 0]);
+        assert_eq!(found(&mut b, "bpm:").len(), 3, "a filter still being typed filters nothing");
+        assert_eq!(found(&mut b, "").len(), 3);
+        let _ = ctx;
+    }
+
+    #[test]
+    fn short_clock_format() {
+        assert_eq!(short_clock(0.0), "");
+        assert_eq!(short_clock(59.4), "0:59");
+        assert_eq!(short_clock(59.6), "1:00");
+        assert_eq!(short_clock(372.0), "6:12");
+    }
+}

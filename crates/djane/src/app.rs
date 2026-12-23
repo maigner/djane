@@ -1,0 +1,1584 @@
+//! The window: a bar for the audio device, two decks, the mixer strip, and
+//! below them the library between the two playlists.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use djane_analysis::key::Key;
+use djane_analysis::sidecar::{Sidecar, Source, Store};
+use djane_engine::controls::{eq_gain, level_gain, speed_from_percent};
+use djane_engine::{
+    Band, BeatGrid, Command, Curve, DeckId, GridSegment, KeyLockQuality, Routing,
+};
+use djane_library::meta::file_stem;
+use djane_library::settings::Paths;
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, vec2};
+
+use crate::analysis::{Analyser, Status};
+use crate::audio::Audio;
+use crate::browser::{AuditionView, Browser, DragItem, Reference, Request, TrackFacts, View};
+use crate::loader::{self, LoadResult, Loaded, Purpose};
+use crate::trackpad::{self, DeckView, ScrollGesture, ScrollWatch};
+use crate::waveform::{self, Peaks};
+
+const DECK_COLOURS: [Color32; 2] =
+    [Color32::from_rgb(79, 163, 255), Color32::from_rgb(255, 159, 67)];
+/// The pitch control's ranges, in percent either way; the button next to
+/// it steps through them.
+const PITCH_RANGES: [f32; 3] = [8.0, 16.0, 50.0];
+/// The output delay is not trusted beyond this, in seconds.
+const MAX_OUTPUT_DELAY_S: f64 = 0.25;
+const WAVEFORM_HEIGHT: f32 = 40.0;
+const ZOOM_HEIGHT: f32 = 60.0;
+/// How far the grid arrows move the beat grid, and with Shift held.
+const GRID_STEP_S: f64 = 0.005;
+const GRID_FINE_STEP_S: f64 = 0.001;
+/// Taps further apart than this start a new tempo measurement.
+const TAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How much later than the mouse reports it the engine replays a scratch
+/// movement. It has to cover the gap between two frames of the window with
+/// some to spare; the sound follows the hand by this much.
+const MOUSE_SCRATCH_DELAY_S: f64 = 0.04;
+/// The meters' bottom end, in dB below full scale.
+const METER_FLOOR_DB: f32 = -48.0;
+/// How long the clip lamp stays lit after the master last clipped.
+const CLIP_HOLD: Duration = Duration::from_millis(1500);
+
+/// What the app was started with.
+pub struct Options {
+    /// Output device to use: any part of its name.
+    pub device: Option<String>,
+    /// Files to put on deck A and deck B.
+    pub files: [Option<PathBuf>; 2],
+    /// Where settings, playlists and the library index are kept.
+    pub paths: Paths,
+    /// Music folder for this run, instead of the one in the settings.
+    pub music_folder: Option<PathBuf>,
+}
+
+/// The track being previewed on the headphones.
+struct Audition {
+    path: PathBuf,
+    name: String,
+    duration_s: f64,
+    /// The engine's count of auditions before this one started; once the
+    /// count has passed it, "not playing" means this one has ended.
+    loads_before: u64,
+}
+
+/// Decoded tracks kept ready for each deck's next playlist entry, so that
+/// loading it takes no time.
+#[derive(Default)]
+struct Preload {
+    ready: [Option<(PathBuf, Loaded)>; 2],
+    /// What is being decoded right now.
+    pending: [Option<PathBuf>; 2],
+    /// A file that could not be decoded; not tried again until the next
+    /// entry changes.
+    failed: [Option<PathBuf>; 2],
+}
+
+/// The track on a deck, as far as the UI needs to know it.
+struct TrackInfo {
+    path: PathBuf,
+    duration_s: f64,
+    /// The whole track at a glance, and in detail for the zoomed view.
+    peaks: Peaks,
+    detail: Peaks,
+    /// Tempo, beat grid and key, if known.
+    sidecar: Option<Sidecar>,
+}
+
+/// The mouse dragging a deck's zoomed waveform.
+#[derive(Clone, Copy)]
+struct MouseScratch {
+    /// Where the pointer came down, and where the playhead was then.
+    grabbed_x: f32,
+    grabbed_position_s: f64,
+    /// Where the hand wants the playhead now.
+    target_s: f64,
+}
+
+/// A correction to a deck's beat grid or key, made with the grid tools.
+#[derive(Clone, Copy)]
+enum GridEdit {
+    /// The beat nearest the playhead becomes the ONE.
+    One,
+    /// Move the grid by this many seconds.
+    Shift(f64),
+    HalfBeat,
+    Double,
+    Halve,
+    /// One tap of the tempo button.
+    Tap,
+    BeatsPerBar(u32),
+    Key(Key),
+}
+
+/// One deck's controls as shown in the window.
+struct DeckUi {
+    id: DeckId,
+    title: String,
+    track: Option<TrackInfo>,
+    /// Name of a file that is being decoded for this deck.
+    loading: Option<String>,
+    error: Option<String>,
+    pitch_percent: f32,
+    /// How far the pitch control reaches, in percent either way.
+    pitch_range: f32,
+    /// Whether the pitch control is being moved with the mouse right now.
+    pitch_held: bool,
+    /// Level fader position, 0..1.
+    level: f32,
+    /// EQ knob positions, 0..1 with 0.5 as flat.
+    eq: [f32; 3],
+    kill: [bool; 3],
+    cue: bool,
+    /// Recent taps of the tempo button: when, and where the playhead was.
+    taps: Vec<(Instant, f64)>,
+    /// The mouse's hold on the record, while the zoomed waveform is dragged.
+    scratch: Option<MouseScratch>,
+
+    /// Where the deck was drawn last frame, for files dropped onto it.
+    rect: Rect,
+    /// Where its zoomed waveform was drawn last frame, for scrolling on it.
+    zoom_rect: Rect,
+}
+
+impl DeckUi {
+    fn new(id: DeckId) -> Self {
+        DeckUi {
+            id,
+            title: String::new(),
+            track: None,
+            loading: None,
+            error: None,
+            pitch_percent: 0.0,
+            pitch_range: PITCH_RANGES[0],
+            pitch_held: false,
+            level: 1.0,
+            eq: [0.5; 3],
+            kill: [false; 3],
+            cue: false,
+            taps: Vec::new(),
+            scratch: None,
+            rect: Rect::NOTHING,
+            zoom_rect: Rect::NOTHING,
+        }
+    }
+
+    fn colour(&self) -> Color32 {
+        DECK_COLOURS[self.id.index()]
+    }
+}
+
+pub struct App {
+    audio: Audio,
+    decks: [DeckUi; 2],
+    browser: Browser,
+    analyser: Analyser,
+    preload: Preload,
+    audition: Option<Audition>,
+    audition_loading: Option<PathBuf>,
+    /// Whether each deck was playing a frame ago, to notice a track ending.
+    was_playing: [bool; 2],
+    /// Two fingers on the trackpad: the strokes, and what they do to a deck.
+    scroll: ScrollWatch,
+    gesture: ScrollGesture,
+    crossfader: f32,
+    curve: Curve,
+    cue_mix: f32,
+    headroom_db: f32,
+    loads_tx: Sender<LoadResult>,
+    loads_rx: Receiver<LoadResult>,
+    clipped_at: Option<Instant>,
+    /// Highest engine load over the last second or so, for display.
+    load: f32,
+    load_sampled_at: Instant,
+}
+
+impl App {
+    pub fn new(options: Options, ctx: &egui::Context) -> Self {
+
+        // Sidecars go next to the tracks; this folder is for tracks whose
+        // own folder cannot be written to.
+        let store = Store { fallback_dir: Some(options.paths.cache_dir.join("sidecars")) };
+        let wake = ctx.clone();
+        let analyser = Analyser::new(store, move || wake.request_repaint());
+
+        let browser = Browser::new(options.paths, options.music_folder, ctx);
+        let quality = match browser.settings().key_lock_quality.trim().to_lowercase().as_str() {
+            "light" => KeyLockQuality::Light,
+            _ => KeyLockQuality::High,
+        };
+        let mut audio = Audio::new(quality);
+        audio.start(options.device.as_deref());
+
+        let (loads_tx, loads_rx) = channel();
+        let mut app = App {
+            audio,
+            decks: [DeckUi::new(DeckId::A), DeckUi::new(DeckId::B)],
+            browser,
+            analyser,
+            preload: Preload::default(),
+            audition: None,
+            audition_loading: None,
+            was_playing: [false; 2],
+            scroll: ScrollWatch::default(),
+            gesture: ScrollGesture::default(),
+            crossfader: 0.5,
+            curve: Curve::Blend,
+            cue_mix: 0.0,
+            headroom_db: 0.0,
+            loads_tx,
+            loads_rx,
+            clipped_at: None,
+            load: 0.0,
+            load_sampled_at: Instant::now(),
+        };
+
+        let key_lock = app.browser.settings().key_lock;
+        for deck in DeckId::ALL {
+            app.audio.send(Command::SetKeyLock { deck, on: key_lock });
+        }
+
+        // Files named on the command line are decoded before the window
+        // opens, so the decks are ready in the first frame.
+        for (deck, path) in DeckId::ALL.into_iter().zip(options.files) {
+            if let Some(path) = path {
+                let result = loader::load(&path, Some(app.analyser.store()));
+                app.finish_load(LoadResult { purpose: Purpose::Deck(deck), path, result });
+            }
+        }
+        app
+    }
+
+    fn decode(&mut self, purpose: Purpose, path: PathBuf, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        // Previews are only listened to; they need no analysis.
+        let store = (purpose != Purpose::Audition).then(|| self.analyser.store().clone());
+        loader::load_in_background(purpose, path, store, self.loads_tx.clone(), move || {
+            ctx.request_repaint()
+        });
+    }
+
+    /// Put a file on a deck: at once if it is the preloaded one, otherwise
+    /// after decoding it in the background.
+    fn load_to_deck(&mut self, deck: DeckId, path: PathBuf, ctx: &egui::Context) {
+        let d = deck.index();
+        if self.preload.ready[d].as_ref().is_some_and(|(ready, _)| *ready == path)
+            && let Some((path, loaded)) = self.preload.ready[d].take()
+        {
+            self.put_on_deck(deck, &path, Ok(loaded));
+            return;
+        }
+        self.decks[d].loading = Some(self.browser.name_of(&path));
+        self.decks[d].error = None;
+        self.decode(Purpose::Deck(deck), path, ctx);
+    }
+
+    fn put_on_deck(&mut self, deck: DeckId, path: &Path, result: Result<Loaded, String>) {
+        let ui_deck = &mut self.decks[deck.index()];
+        ui_deck.loading = None;
+        match result {
+            Ok(Loaded { track, peaks, detail, name, sidecar }) => {
+                if let Some(sidecar) = &sidecar {
+                    self.analyser.note(path, sidecar);
+                }
+                ui_deck.title = name;
+                ui_deck.track = Some(TrackInfo {
+                    path: path.to_path_buf(),
+                    duration_s: track.duration_s(),
+                    peaks,
+                    detail,
+                    sidecar,
+                });
+                ui_deck.taps.clear();
+                ui_deck.error = None;
+                let grid = ui_deck.track.as_ref().and_then(|t| t.sidecar.as_ref()).and_then(engine_grid);
+                self.audio.send(Command::Load { deck, track });
+                self.audio.send(Command::SetGrid { deck, grid });
+            }
+            Err(message) => {
+                ui_deck.error = Some(format!("{}: {message}", file_stem(path)));
+            }
+        }
+    }
+
+    fn finish_load(&mut self, load: LoadResult) {
+        match load.purpose {
+            Purpose::Deck(deck) => self.put_on_deck(deck, &load.path, load.result),
+            Purpose::Preload(deck) => {
+                let d = deck.index();
+                if self.preload.pending[d].as_ref() != Some(&load.path) {
+                    return; // no longer wanted
+                }
+                self.preload.pending[d] = None;
+                match load.result {
+                    Ok(loaded) => self.preload.ready[d] = Some((load.path, loaded)),
+                    Err(_) => self.preload.failed[d] = Some(load.path),
+                }
+            }
+            Purpose::Audition => {
+                if self.audition_loading.as_ref() != Some(&load.path) {
+                    return; // another preview was asked for meanwhile
+                }
+                self.audition_loading = None;
+                // A file that cannot be decoded simply does not play.
+                if let Ok(Loaded { track, name, .. }) = load.result {
+                    self.audition = Some(Audition {
+                        path: load.path,
+                        name,
+                        duration_s: track.duration_s(),
+                        loads_before: self.audio.shared().audition().loads(),
+                    });
+                    self.audio.send(Command::Audition { track, start_s: 0.0 });
+                }
+            }
+        }
+    }
+
+    /// Keep each deck's next playlist entry decoded and ready.
+    fn maintain_preloads(&mut self, ctx: &egui::Context) {
+        for deck in DeckId::ALL {
+            let d = deck.index();
+            let want = self.browser.playlists[d].list.next().map(Path::to_path_buf);
+            if self.preload.ready[d].as_ref().map(|(path, _)| path) != want.as_ref() {
+                self.preload.ready[d] = None;
+            }
+            if self.preload.failed[d] != want {
+                self.preload.failed[d] = None;
+            }
+            let Some(want) = want else {
+                continue;
+            };
+            let idle = self.preload.ready[d].is_none()
+                && self.preload.pending[d].as_ref() != Some(&want)
+                && self.preload.failed[d].as_ref() != Some(&want);
+            if idle {
+                self.preload.pending[d] = Some(want.clone());
+                self.decode(Purpose::Preload(deck), want, ctx);
+            }
+        }
+    }
+
+    /// When a deck's track has played to its end and its playlist is set to
+    /// auto-load, put the next entry on the deck.
+    fn auto_load(&mut self, ctx: &egui::Context) {
+        for deck in DeckId::ALL {
+            let d = deck.index();
+            let state = self.audio.shared().deck(deck);
+            let (playing, position_s) = (state.is_playing(), state.position_s());
+            let was_playing = std::mem::replace(&mut self.was_playing[d], playing);
+            let duration = self.decks[d].track.as_ref().map_or(0.0, |t| t.duration_s);
+            let ended = was_playing && !playing && duration > 0.0 && position_s >= duration - 0.25;
+            if ended
+                && self.browser.playlists[d].auto_load
+                && let Some(path) = self.browser.advance(deck)
+            {
+                self.load_to_deck(deck, path, ctx);
+            }
+        }
+    }
+
+    fn handle(&mut self, request: Request, ctx: &egui::Context) {
+        match request {
+            Request::Load { deck, path } => self.load_to_deck(deck, path, ctx),
+            Request::Audition(path) => {
+                if self.audition.as_ref().is_some_and(|a| a.path == path) {
+                    self.stop_audition();
+                } else {
+                    self.audition_loading = Some(path.clone());
+                    self.decode(Purpose::Audition, path, ctx);
+                }
+            }
+            Request::StopAudition => self.stop_audition(),
+            Request::SeekAudition(seconds) => self.audio.send(Command::SeekAudition { seconds }),
+            Request::AnalyseAll => {
+                for path in self.browser.library_paths() {
+                    self.analyser.want(&path);
+                }
+            }
+        }
+    }
+
+    /// The mouse on a deck's zoomed waveform: press and drag to move the
+    /// record by hand.
+    fn mouse_scratch(
+        &mut self,
+        ui: &egui::Ui,
+        index: usize,
+        zoomed: &waveform::Zoomed,
+        position_s: f64,
+        duration_s: f64,
+    ) {
+        let id = self.decks[index].id;
+        let response = &zoomed.response;
+        // The clock the reports are stamped with: the window's own.
+        let now = ui.input(|i| i.time);
+
+        if self.decks[index].scratch.is_none() && pressed(response) {
+            let grabbed_x = response.interact_pointer_pos().map_or(response.rect.center().x, |p| p.x);
+            self.decks[index].scratch =
+                Some(MouseScratch { grabbed_x, grabbed_position_s: position_s, target_s: position_s });
+            self.audio.send(Command::ScratchStart {
+                deck: id,
+                at_s: now,
+                delay_s: MOUSE_SCRATCH_DELAY_S,
+            });
+        }
+        if let Some(mut scratch) = self.decks[index].scratch {
+            if response.is_pointer_button_down_on() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    scratch.target_s = waveform::dragged_position(
+                        scratch.grabbed_position_s,
+                        scratch.grabbed_x,
+                        pointer.x,
+                        zoomed.seconds_per_point,
+                        duration_s,
+                    );
+                }
+                self.decks[index].scratch = Some(scratch);
+                // Reported every frame, also while the hand holds still, so
+                // that the engine always knows where the hand is.
+                self.audio.send(Command::ScratchMove {
+                    deck: id,
+                    at_s: now,
+                    position_s: scratch.target_s,
+                });
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.ctx().request_repaint();
+            } else {
+                self.decks[index].scratch = None;
+                self.audio.send(Command::ScratchEnd { deck: id });
+            }
+        } else if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+    }
+
+    /// Where a deck's playhead is by ear: the engine reports where it has
+    /// computed up to, and what is heard lags by the output delay.
+    fn heard_position_s(&self, deck: DeckId) -> f64 {
+        let state = self.audio.shared().deck(deck);
+        let lag = if state.is_playing() { self.output_delay_s() * state.speed() } else { 0.0 };
+        (state.position_s() - lag).max(0.0)
+    }
+
+    /// Two fingers on the trackpad over a deck's zoomed waveform: sideways
+    /// nudges the deck, up and down scratches it.
+    fn trackpad(&mut self, ctx: &egui::Context) {
+        let (frame, now) = ctx.input(|i| (self.scroll.take(&i.events, i.time), i.time));
+        let hovered = trackpad::deck_under(
+            ctx.pointer_hover_pos(),
+            [self.decks[0].zoom_rect, self.decks[1].zoom_rect],
+        );
+        let views = DeckId::ALL.map(|deck| {
+            let ui_deck = &self.decks[deck.index()];
+            // A deck the mouse is scratching is left to the mouse.
+            let track = ui_deck.track.as_ref().filter(|_| ui_deck.scratch.is_none())?;
+            Some(DeckView {
+                position_s: self.heard_position_s(deck),
+                duration_s: track.duration_s,
+            })
+        });
+        let actions = self.gesture.step(frame, now, hovered, views);
+        for action in &actions {
+            let command = match *action {
+                trackpad::Action::Nudge { deck, seconds } => {
+                    Command::Nudge { deck: DeckId::ALL[deck], seconds }
+                }
+                trackpad::Action::ScratchStart { deck } => Command::ScratchStart {
+                    deck: DeckId::ALL[deck],
+                    at_s: now,
+                    delay_s: MOUSE_SCRATCH_DELAY_S,
+                },
+                trackpad::Action::ScratchMove { deck, position_s } => {
+                    Command::ScratchMove { deck: DeckId::ALL[deck], at_s: now, position_s }
+                }
+                trackpad::Action::ScratchEnd { deck } => {
+                    Command::ScratchEnd { deck: DeckId::ALL[deck] }
+                }
+            };
+            self.audio.send(command);
+        }
+        // While a record is held by the fingers, frames have to keep
+        // coming: to show it, and to notice when it is let go.
+        if !actions.is_empty() || self.gesture.scratching().is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Carry out a grid or key correction on a deck's track and save it.
+    fn apply_edit(&mut self, index: usize, edit: GridEdit, position_s: f64, playing: bool) {
+        let deck = &mut self.decks[index];
+        let Some(track) = &mut deck.track else {
+            return;
+        };
+        // A track without a sidecar (nothing could be written when it was
+        // loaded) gets one now, to hold the correction.
+        if track.sidecar.is_none() {
+            track.sidecar = Source::of(&track.path, track.duration_s).ok().map(Sidecar::new);
+        }
+        let Some(sidecar) = &mut track.sidecar else {
+            return;
+        };
+        let changed = match edit {
+            GridEdit::One => sidecar.set_one(position_s),
+            GridEdit::Shift(seconds) => sidecar.shift_grid(seconds),
+            GridEdit::HalfBeat => sidecar.shift_grid_half_a_beat(),
+            GridEdit::Double => sidecar.double_tempo(),
+            GridEdit::Halve => sidecar.halve_tempo(),
+            GridEdit::BeatsPerBar(beats) => sidecar.set_beats_per_bar(beats),
+            GridEdit::Key(key) => {
+                sidecar.set_key(key);
+                true
+            }
+            GridEdit::Tap => {
+                match tapped_tempo(&mut deck.taps, Instant::now(), position_s, playing) {
+                    Some((bpm, one_s)) => sidecar.set_steady_tempo(bpm, one_s),
+                    None => false,
+                }
+            }
+        };
+        if !changed {
+            return;
+        }
+        match self.analyser.store().write(&track.path, sidecar) {
+            Ok(_) => self.analyser.note(&track.path, sidecar),
+            Err(e) => deck.error = Some(format!("The correction could not be saved: {e:#}")),
+        }
+        // Sync goes by the grid as it is now.
+        let grid = engine_grid(sidecar);
+        self.audio.send(Command::SetGrid { deck: deck.id, grid });
+        self.browser.mark_facts_changed();
+    }
+
+    /// How far the engine's positions run ahead of what is heard, in seconds.
+    fn output_delay_s(&self) -> f64 {
+        self.audio
+            .stream()
+            .map_or(0.0, |s| s.stats.output_delay_s(s.sample_rate))
+            .clamp(0.0, MAX_OUTPUT_DELAY_S)
+    }
+
+    /// The deck's tempo and key as they sound now, for marking tracks that
+    /// would go with it: the deck that is playing; if both are, the one the
+    /// crossfader favours.
+    fn reference(&self) -> Option<Reference> {
+        let shared = self.audio.shared();
+        let playing = DeckId::ALL.map(|d| shared.deck(d).is_playing());
+        let deck = match playing {
+            [true, false] => DeckId::A,
+            [false, true] => DeckId::B,
+            [true, true] => {
+                if self.crossfader <= 0.5 {
+                    DeckId::A
+                } else {
+                    DeckId::B
+                }
+            }
+            [false, false] => return None,
+        };
+        let state = shared.deck(deck);
+        let ui_deck = &self.decks[deck.index()];
+        let sidecar = ui_deck.track.as_ref()?.sidecar.as_ref()?;
+        let speed = state.speed();
+        let bpm = sidecar.tempo.as_ref()?.map.bpm_at(state.position_s()) * speed;
+        let shift = if state.key_lock() { 0 } else { semitones_of(speed) };
+        let key = sidecar.key.as_ref().and_then(|k| k.key()).map(|k| k.transposed(shift));
+        Some(Reference { bpm, key, range_percent: PITCH_RANGES[0] as f64 })
+    }
+
+    fn stop_audition(&mut self) {
+        self.audio.send(Command::StopAudition);
+        self.audition = None;
+    }
+
+    /// Forget the preview once it has played to its end.
+    fn retire_finished_audition(&mut self) {
+        let state = self.audio.shared().audition();
+        if self.audition.as_ref().is_some_and(|a| state.loads() > a.loads_before && !state.is_playing())
+        {
+            self.audition = None;
+        }
+    }
+
+    /// Files dropped on the window go to the deck under the pointer, else to
+    /// the first empty deck, else to deck A.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let (paths, pointer) = ctx.input(|i| {
+            let paths: Vec<PathBuf> =
+                i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect();
+            (paths, i.pointer.latest_pos())
+        });
+        for path in paths {
+            let under_pointer =
+                pointer.and_then(|p| self.decks.iter().find(|d| d.rect.contains(p)).map(|d| d.id));
+            let first_empty =
+                self.decks.iter().find(|d| d.track.is_none() && d.loading.is_none()).map(|d| d.id);
+            let deck = under_pointer.or(first_empty).unwrap_or(DeckId::A);
+            self.load_to_deck(deck, path, ctx);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Output");
+            let current = self.audio.device.clone().unwrap_or_else(|| "(none)".into());
+            let mut chosen: Option<String> = None;
+            egui::ComboBox::from_id_salt("output-device").selected_text(&current).width(220.0).show_ui(
+                ui,
+                |ui| {
+                    for output in &self.audio.outputs {
+                        let label = format!("{} ({} outputs)", output.name, output.channels);
+                        if ui.selectable_label(output.name == current, label).clicked() {
+                            chosen = Some(output.name.clone());
+                        }
+                    }
+                },
+            );
+            if let Some(name) = chosen {
+                self.audio.start(Some(&name));
+            }
+            if ui.button("Rescan").on_hover_text("Look for audio devices again").clicked() {
+                self.audio.refresh_outputs();
+            }
+
+            ui.separator();
+            ui.label("Routing");
+            let mut routing = self.audio.routing;
+            let name = |r: Routing| match r {
+                Routing::MasterCue => "Master 1/2 + cue 3/4",
+                Routing::TwoChannels => "Deck A 1/2 + deck B 3/4",
+                Routing::Stereo => "Master 1/2 only",
+            };
+            egui::ComboBox::from_id_salt("routing").selected_text(name(routing)).width(190.0).show_ui(
+                ui,
+                |ui| {
+                    for r in [Routing::MasterCue, Routing::TwoChannels, Routing::Stereo] {
+                        ui.selectable_value(&mut routing, r, name(r));
+                    }
+                },
+            );
+            if routing != self.audio.routing {
+                self.audio.set_routing(routing);
+            }
+
+            ui.separator();
+            self.status(ui);
+        });
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        let warning = ui.visuals().warn_fg_color;
+        let error = ui.visuals().error_fg_color;
+        if let Some(message) = &self.audio.error {
+            ui.colored_label(error, format!("No sound: {message}"));
+            return;
+        }
+        let Some(stream) = self.audio.stream() else {
+            ui.colored_label(error, "No sound: no output device");
+            return;
+        };
+
+        if self.load_sampled_at.elapsed() > Duration::from_secs(1) {
+            self.load = stream.stats.take_peak_load();
+            self.load_sampled_at = Instant::now();
+        }
+        let buffer = stream.stats.max_callback_frames();
+        ui.label(format!(
+            "{} Hz · {} frames ({:.1} ms) · delay {:.0} ms · load {:.0} %",
+            stream.sample_rate,
+            buffer,
+            buffer as f32 * 1000.0 / stream.sample_rate as f32,
+            stream.stats.output_delay_s(stream.sample_rate) * 1000.0,
+            self.load * 100.0
+        ));
+        let problems = stream.stats.errors() + stream.stats.skipped();
+        if problems > 0 {
+            ui.colored_label(warning, format!("{problems} dropouts"));
+        }
+        if self.audio.routing != Routing::Stereo && !self.audio.has_cue_outputs() {
+            ui.colored_label(warning, "this device has no outputs 3/4");
+        }
+        let waiting = self.analyser.pending();
+        if waiting > 0 {
+            ui.spinner();
+            ui.label(format!("analysing {waiting} {}", if waiting == 1 { "track" } else { "tracks" }));
+        }
+    }
+
+    fn deck(&mut self, ui: &mut egui::Ui, index: usize) {
+        let id = self.decks[index].id;
+        let colour = self.decks[index].colour();
+        let position_s = self.heard_position_s(id);
+        let state = self.audio.shared().deck(id);
+        let (playing, peak, speed, held, key_lock) = (
+            state.is_playing(),
+            state.peak(),
+            state.speed(),
+            state.sync_hold(),
+            state.key_lock(),
+        );
+        let mut edit: Option<GridEdit> = None;
+
+        // The pitch control shows the engine's speed, which sync may have
+        // set, unless the user is moving the control at this moment.
+        {
+            let deck = &mut self.decks[index];
+            if !deck.pitch_held {
+                deck.pitch_percent = ((speed - 1.0) * 100.0) as f32;
+            }
+            while deck.pitch_percent.abs() > deck.pitch_range + 0.005
+                && deck.pitch_range < PITCH_RANGES[PITCH_RANGES.len() - 1]
+            {
+                deck.pitch_range = next_pitch_range(deck.pitch_range);
+            }
+        }
+        let can_sync = self.decks.iter().all(|d| {
+            d.track.as_ref().and_then(|t| t.sidecar.as_ref()).is_some_and(|s| s.tempo.is_some() && s.grid.is_some())
+        });
+
+        let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // Title line.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(id.letter()).size(26.0).strong().color(colour));
+                let deck = &self.decks[index];
+                let duration = deck.track.as_ref().map_or(0.0, |t| t.duration_s);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.monospace(format!("{} / {}", clock(position_s), clock(duration)));
+                    if let Some(text) = tempo_and_key(deck, position_s, speed, key_lock) {
+                        ui.label(RichText::new(text).strong());
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some(name) = &deck.loading {
+                            ui.spinner();
+                            ui.label(format!("Loading {name}…"));
+                        } else if let Some(message) = &deck.error {
+                            ui.colored_label(ui.visuals().error_fg_color, message);
+                        } else if deck.track.is_some() {
+                            ui.add(egui::Label::new(RichText::new(&deck.title).strong()).truncate());
+                        } else {
+                            ui.weak("Empty. Press Load, or drop a file here.");
+                        }
+                    });
+                });
+            });
+
+            // Overview waveform; click or drag to move the playhead.
+            let deck = &self.decks[index];
+            let duration = deck.track.as_ref().map_or(0.0, |t| t.duration_s);
+            let progress = if duration > 0.0 { (position_s / duration) as f32 } else { 0.0 };
+            let peaks = deck.track.as_ref().map(|t| &t.peaks);
+            if let Some(target) = waveform::overview(ui, peaks, progress, WAVEFORM_HEIGHT, colour) {
+                let seconds = target as f64 * duration;
+                self.audio.send(Command::Seek { deck: id, seconds });
+            }
+
+            // The stretch around the playhead, with the beat grid.
+            let track = self.decks[index].track.as_ref();
+            let grid = track
+                .and_then(|t| t.sidecar.as_ref())
+                .and_then(|s| Some((&s.tempo.as_ref()?.map, s.grid.as_ref()?)));
+            let detail = track.map(|t| &t.detail);
+            // While the mouse has the record, the view shows where the hand
+            // is, at once; the sound follows a moment later.
+            let by_scroll = self.gesture.scratching().filter(|(deck, _)| *deck == index);
+            let shown_s = match (self.decks[index].scratch, by_scroll) {
+                (Some(mouse), _) => mouse.target_s,
+                (None, Some((_, target_s))) => target_s,
+                (None, None) => position_s,
+            };
+            let zoomed = waveform::zoomed(ui, detail, duration, shown_s, ZOOM_HEIGHT, colour, grid);
+            self.decks[index].zoom_rect = zoomed.response.rect;
+            if self.decks[index].track.is_some() {
+                self.mouse_scratch(ui, index, &zoomed, position_s, duration);
+            }
+
+            // Transport and sync.
+            ui.horizontal(|ui| {
+                let has_track = self.decks[index].track.is_some();
+                let play = egui::Button::new(if playing { "⏸ Pause" } else { "▶ Play" })
+                    .min_size(vec2(84.0, 28.0));
+                if ui.add_enabled(has_track, play).clicked() {
+                    self.audio.send(Command::SetPlaying { deck: id, playing: !playing });
+                }
+
+                let deck = &mut self.decks[index];
+                let cue = egui::Button::new("🎧 CUE").selected(deck.cue).min_size(vec2(70.0, 28.0));
+                if ui.add(cue).on_hover_text("Send this deck to the headphones").clicked() {
+                    deck.cue = !deck.cue;
+                    let on = deck.cue;
+                    self.audio.send(Command::SetCue { deck: id, on });
+                }
+
+                if ui.add(egui::Button::new("Load…").min_size(vec2(60.0, 28.0))).clicked()
+                    && let Some(path) =
+                        rfd::FileDialog::new().add_filter("MP3 audio", &["mp3"]).pick_file()
+                {
+                    self.load_to_deck(id, path, ui.ctx());
+                }
+
+                let other = if index == 0 { "B" } else { "A" };
+                let sync = egui::Button::new("SYNC").min_size(vec2(52.0, 28.0));
+                if ui
+                    .add_enabled(can_sync, sync)
+                    .on_hover_text(format!(
+                        "Match this deck to deck {other}, once: the same tempo, and beats and \
+                         bars falling together"
+                    ))
+                    .clicked()
+                {
+                    self.audio.send(Command::Sync { deck: id });
+                }
+                let hold = egui::Button::new("Hold").selected(held).min_size(vec2(44.0, 28.0));
+                if ui
+                    .add_enabled(can_sync || held, hold)
+                    .on_hover_text(format!(
+                        "Keep this deck matched to deck {other}: its tempo follows, and it \
+                         starts in step when Play is pressed. Moving the pitch control ends it."
+                    ))
+                    .clicked()
+                {
+                    self.audio.send(Command::SetSyncHold { deck: id, on: !held });
+                }
+                let key = egui::Button::new("KEY").selected(key_lock).min_size(vec2(44.0, 28.0));
+                if ui
+                    .add(key)
+                    .on_hover_text(
+                        "Key-lock: with it on, the pitch control changes the tempo and leaves \
+                         the pitch of the music alone. With it off they move together, as on \
+                         a turntable.",
+                    )
+                    .clicked()
+                {
+                    self.audio.send(Command::SetKeyLock { deck: id, on: !key_lock });
+                }
+            });
+
+            // Pitch: a row of its own, so the control is long enough to set
+            // a tempo finely.
+            ui.horizontal(|ui| {
+                ui.label("Pitch");
+                let deck = &mut self.decks[index];
+                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
+                let slider = egui::Slider::new(&mut deck.pitch_percent, -deck.pitch_range..=deck.pitch_range)
+                    .fixed_decimals(2)
+                    .suffix(" %");
+                let response = ui.add(slider);
+                deck.pitch_held = response.dragged() || response.has_focus();
+                let mut changed = reset_on_double_click(response, &mut deck.pitch_percent, 0.0);
+                if ui.small_button("0").on_hover_text("Back to original speed").clicked() {
+                    deck.pitch_percent = 0.0;
+                    changed = true;
+                }
+                if ui
+                    .small_button(format!("±{:.0}", deck.pitch_range))
+                    .on_hover_text("How far the pitch control reaches, in percent; click for the next range")
+                    .clicked()
+                {
+                    deck.pitch_range = next_pitch_range(deck.pitch_range);
+                    if deck.pitch_percent.abs() > deck.pitch_range {
+                        deck.pitch_percent = deck.pitch_percent.clamp(-deck.pitch_range, deck.pitch_range);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let speed = speed_from_percent(deck.pitch_percent);
+                    self.audio.send(Command::SetSpeed { deck: id, speed });
+                }
+            });
+
+            // EQ: three equal columns, one per band.
+            ui.columns(3, |columns| {
+                for ((band, name), ui) in
+                    Band::ALL.into_iter().zip(["Low", "Mid", "High"]).zip(columns.iter_mut())
+                {
+                    ui.horizontal(|ui| {
+                        let deck = &mut self.decks[index];
+                        let b = band as usize;
+                        ui.label(name);
+                        // Leave room for the Kill button after the slider.
+                        ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(30.0);
+                        let slider =
+                            egui::Slider::new(&mut deck.eq[b], 0.0..=1.0).show_value(false);
+                        let response = ui.add(slider).on_hover_text(format!(
+                            "{name}: left end kills the band, centre is flat, right end is \
+                             +6 dB. Double-click for flat."
+                        ));
+                        let mut changed = reset_on_double_click(response, &mut deck.eq[b], 0.5);
+                        let kill = egui::Button::new("Kill").selected(deck.kill[b]).small();
+                        if ui.add(kill).clicked() {
+                            deck.kill[b] = !deck.kill[b];
+                            changed = true;
+                        }
+                        if changed {
+                            let gain = if deck.kill[b] { 0.0 } else { eq_gain(deck.eq[b]) };
+                            self.audio.send(Command::SetEq { deck: id, band, gain });
+                        }
+                    });
+                }
+            });
+
+            // Level and meter.
+            ui.horizontal(|ui| {
+                let deck = &mut self.decks[index];
+                ui.label("Level");
+                ui.spacing_mut().slider_width = (ui.available_width() * 0.5).max(80.0);
+                let slider = egui::Slider::new(&mut deck.level, 0.0..=1.0).show_value(false);
+                if reset_on_double_click(ui.add(slider), &mut deck.level, 1.0) {
+                    let gain = level_gain(deck.level);
+                    self.audio.send(Command::SetLevel { deck: id, gain });
+                }
+                meter(ui, peak, vec2(ui.available_width().max(40.0), 12.0));
+            });
+
+            // Beat grid and key corrections.
+            ui.horizontal(|ui| {
+                let deck = &self.decks[index];
+                let sidecar = deck.track.as_ref().and_then(|t| t.sidecar.as_ref());
+                let has_track = deck.track.is_some();
+                let has_grid = sidecar.is_some_and(|s| s.tempo.is_some() && s.grid.is_some());
+                let step = if ui.input(|i| i.modifiers.shift) { GRID_FINE_STEP_S } else { GRID_STEP_S };
+
+                ui.label("Grid");
+                let tools = [
+                    ("ONE", "Make the beat nearest the playhead the first of its bar", GridEdit::One),
+                    ("◀", "Move the grid 5 ms earlier (1 ms with Shift held)", GridEdit::Shift(-step)),
+                    ("▶", "Move the grid 5 ms later (1 ms with Shift held)", GridEdit::Shift(step)),
+                    ("½", "Move the grid by half a beat, if it sits on the off-beats", GridEdit::HalfBeat),
+                    ("×2", "Twice the tempo: a beat added between each two", GridEdit::Double),
+                    ("÷2", "Half the tempo: every second beat dropped", GridEdit::Halve),
+                ];
+                for (label, hint, action) in tools {
+                    let button = egui::Button::new(label).small();
+                    let response = ui.add_enabled(has_grid, button).on_hover_text(hint);
+                    // ONE is timed to the music: it acts the moment the
+                    // mouse button goes down, not when it comes back up.
+                    let fired = match action {
+                        GridEdit::One => pressed(&response),
+                        _ => response.clicked(),
+                    };
+                    if fired {
+                        edit = Some(action);
+                    }
+                }
+                let tap = egui::Button::new("Tap").small();
+                let response = ui.add_enabled(has_track, tap).on_hover_text(
+                    "Tap along with the beat, four times or more, to set a steady tempo by \
+                     hand. The last tap becomes the ONE.",
+                );
+                if pressed(&response) {
+                    edit = Some(GridEdit::Tap);
+                }
+
+                let mut per_bar = sidecar.and_then(|s| s.grid.as_ref()).map_or(4, |g| g.beats_per_bar);
+                let before = per_bar;
+                let field = egui::DragValue::new(&mut per_bar).range(1..=12).suffix(" / bar");
+                ui.add_enabled(has_grid, field).on_hover_text("Beats per bar");
+                if per_bar != before {
+                    edit = Some(GridEdit::BeatsPerBar(per_bar));
+                }
+
+                ui.separator();
+                ui.label("Key");
+                let current = sidecar.and_then(|s| s.key.as_ref()).and_then(|k| k.key());
+                let label = |key: Key| format!("{}  {}", key.camelot(), key.name());
+                let shown = current.map_or_else(|| "–".to_string(), label);
+                ui.add_enabled_ui(has_track, |ui| {
+                    egui::ComboBox::from_id_salt(("key", index)).selected_text(shown).width(110.0).show_ui(
+                        ui,
+                        |ui| {
+                            for key in Key::all() {
+                                if ui.selectable_label(current == Some(key), label(key)).clicked() {
+                                    edit = Some(GridEdit::Key(key));
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+        });
+        self.decks[index].rect = frame.response.rect;
+        if let Some(edit) = edit {
+            self.apply_edit(index, edit, position_s, playing);
+        }
+
+        // A library track or playlist entry dragged onto the deck is loaded.
+        if let Some(item) = frame.response.dnd_release_payload::<DragItem>()
+            && let Some(path) = self.browser.path_of(&item)
+        {
+            self.browser.mark_loaded(id, &item);
+            self.load_to_deck(id, path, ui.ctx());
+        }
+    }
+
+    fn mixer(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("A").strong().color(DECK_COLOURS[0]));
+                ui.spacing_mut().slider_width = (ui.available_width() * 0.42).max(120.0);
+                let slider = egui::Slider::new(&mut self.crossfader, 0.0..=1.0).show_value(false);
+                let response = ui.add(slider).on_hover_text("Crossfader. Double-click for centre.");
+                if reset_on_double_click(response, &mut self.crossfader, 0.5) {
+                    self.audio.send(Command::SetCrossfader(self.crossfader));
+                }
+                ui.label(RichText::new("B").strong().color(DECK_COLOURS[1]));
+
+                ui.separator();
+                let mut curve = self.curve;
+                ui.selectable_value(&mut curve, Curve::Blend, "Blend")
+                    .on_hover_text("Smooth crossfade");
+                ui.selectable_value(&mut curve, Curve::Cut, "Cut")
+                    .on_hover_text("Both decks at full level except at the ends, for cutting");
+                if curve != self.curve {
+                    self.curve = curve;
+                    self.audio.send(Command::SetCurve(curve));
+                }
+
+                ui.separator();
+                ui.label("Headroom");
+                ui.spacing_mut().slider_width = 90.0;
+                let slider =
+                    egui::Slider::new(&mut self.headroom_db, -12.0..=0.0).fixed_decimals(1).suffix(" dB");
+                let response = ui.add(slider).on_hover_text(
+                    "Turns the master down to leave room for two decks at once. \
+                     Lower it if CLIP lights up.",
+                );
+                if reset_on_double_click(response, &mut self.headroom_db, 0.0) {
+                    let gain = 10f32.powf(self.headroom_db / 20.0);
+                    self.audio.send(Command::SetHeadroom(gain));
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Headphones");
+                ui.label("cue");
+                ui.spacing_mut().slider_width = 140.0;
+                let slider = egui::Slider::new(&mut self.cue_mix, 0.0..=1.0).show_value(false);
+                let response = ui.add(slider).on_hover_text(
+                    "What the headphones carry: the cued decks at the left end, \
+                     the master mix at the right end.",
+                );
+                if reset_on_double_click(response, &mut self.cue_mix, 0.0) {
+                    self.audio.send(Command::SetCueMix(self.cue_mix));
+                }
+                ui.label("master");
+                meter(ui, self.audio.shared().cue_peak(), vec2(90.0, 12.0));
+
+                ui.separator();
+                ui.label("Master");
+                let [left, right] = self.audio.shared().master_peak();
+                let lit = self.clipped_at.is_some_and(|t| t.elapsed() < CLIP_HOLD);
+                let lamp = if lit { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+                let width = (ui.available_width() - 60.0).max(60.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    meter(ui, left, vec2(width, 7.0));
+                    meter(ui, right, vec2(width, 7.0));
+                });
+                ui.label(RichText::new("CLIP").strong().color(lamp));
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(load) = self.loads_rx.try_recv() {
+            self.finish_load(load);
+        }
+        self.trackpad(ctx);
+        self.handle_dropped_files(ctx);
+        self.browser.poll();
+        if self.analyser.poll() {
+            self.browser.mark_facts_changed();
+        }
+        // Tempo and key of library tracks that were analysed before.
+        if self.browser.take_library_changed() {
+            self.analyser.learn_existing(self.browser.library_paths());
+        }
+        // Every playlist entry gets its tempo and key measured, once.
+        for playlist in &self.browser.playlists {
+            for path in playlist.list.entries() {
+                self.analyser.want(path);
+            }
+        }
+        self.auto_load(ctx);
+        self.maintain_preloads(ctx);
+        self.retire_finished_audition();
+        self.audio.pump();
+        if self.audio.shared().take_clipped() {
+            self.clipped_at = Some(Instant::now());
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("top-bar").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.columns(2, |columns| {
+                self.deck(&mut columns[0], 0);
+                self.deck(&mut columns[1], 1);
+            });
+            ui.add_space(6.0);
+            self.mixer(ui);
+            ui.add_space(6.0);
+
+            let analyser = &self.analyser;
+            let facts = |path: &Path| match analyser.status(path) {
+                Status::Pending => TrackFacts::Analysing,
+                Status::Done(summary) => {
+                    TrackFacts::Known { bpm: summary.bpm, key: summary.key.clone() }
+                }
+                Status::Unknown | Status::Failed => TrackFacts::Unknown,
+            };
+            let view = View {
+                audition: self.audition.as_ref().map(|a| AuditionView {
+                    path: &a.path,
+                    name: &a.name,
+                    duration_s: a.duration_s,
+                    position_s: self.audio.shared().audition().position_s(),
+                }),
+                audition_loading: self.audition_loading.as_deref(),
+                cue_available: self.audio.routing == Routing::MasterCue
+                    && self.audio.has_cue_outputs(),
+                deck_colours: DECK_COLOURS,
+                facts: &facts,
+                reference: self.reference(),
+            };
+            let requests = self.browser.ui(ui, &view);
+            for request in requests {
+                self.handle(request, ui.ctx());
+            }
+        });
+
+        // Keep playheads and meters moving.
+        let shared = self.audio.shared();
+        let moving = DeckId::ALL.iter().any(|&d| shared.deck(d).is_playing())
+            || shared.audition().is_playing()
+            || self.browser.is_scanning();
+        let interval = if moving { 16 } else { 100 };
+        ui.ctx().request_repaint_after(Duration::from_millis(interval));
+    }
+}
+
+/// Tempo and key of a deck's track for its title line, as they sound at the
+/// current speed: "126.00 ▶ 128.52 BPM   8A".
+fn tempo_and_key(deck: &DeckUi, position_s: f64, speed: f64, key_lock: bool) -> Option<String> {
+    let sidecar = deck.track.as_ref()?.sidecar.as_ref()?;
+    let mut parts = Vec::new();
+    if let Some(tempo) = &sidecar.tempo {
+        let bpm = tempo.map.bpm_at(position_s);
+        if (speed - 1.0).abs() > 1e-4 {
+            parts.push(format!("{bpm:.2} ▶ {:.2} BPM", bpm * speed));
+        } else {
+            parts.push(format!("{bpm:.2} BPM"));
+        }
+    }
+    if let Some(key) = sidecar.key.as_ref().and_then(|k| k.key()) {
+        // With key-lock the key stays where it is, whatever the speed.
+        let semitones = if key_lock { 0 } else { semitones_of(speed) };
+        if semitones != 0 {
+            parts.push(format!("{} ▶ {}", key.camelot(), key.transposed(semitones).camelot()));
+        } else {
+            parts.push(key.camelot());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("   "))
+}
+
+/// How many semitones a track sounds higher (or lower, if negative) at
+/// this speed. Without key-lock, speed moves the pitch: about 6 % per
+/// semitone.
+fn semitones_of(speed: f64) -> i32 {
+    if speed > 0.0 { (12.0 * speed.log2()).round() as i32 } else { 0 }
+}
+
+/// The next wider pitch range, and after the widest the narrowest again.
+fn next_pitch_range(range: f32) -> f32 {
+    let at = PITCH_RANGES.iter().position(|&r| r >= range).unwrap_or(0);
+    PITCH_RANGES[(at + 1) % PITCH_RANGES.len()]
+}
+
+/// Whether the mouse button went down on this control in this frame. For
+/// controls that are timed to the music; `clicked()` only reports once the
+/// button has come back up, which can be a tenth of a second later.
+fn pressed(response: &egui::Response) -> bool {
+    response.is_pointer_button_down_on() && response.ctx.input(|i| i.pointer.primary_pressed())
+}
+
+/// A sidecar's beat grid in the form the engine uses for sync.
+fn engine_grid(sidecar: &Sidecar) -> Option<Arc<BeatGrid>> {
+    let (tempo, bars) = (sidecar.tempo.as_ref()?, sidecar.grid.as_ref()?);
+    let segments = tempo
+        .map
+        .segments
+        .iter()
+        .map(|s| GridSegment { start_s: s.start_s, period_s: 60.0 / s.bpm, beats: s.beats })
+        .collect();
+    let one = tempo.map.nearest_beat(bars.one_s)? as i64;
+    BeatGrid::new(segments, bars.beats_per_bar, one).map(Arc::new)
+}
+
+/// Record a tap of the tempo button and, from four taps on, work out the
+/// tempo. Returns the tempo in BPM and the position of the last tap.
+///
+/// While the deck plays, the taps are measured in track time, so the pitch
+/// control does not come into it; with the deck stopped, by the clock.
+fn tapped_tempo(
+    taps: &mut Vec<(Instant, f64)>,
+    now: Instant,
+    position_s: f64,
+    playing: bool,
+) -> Option<(f64, f64)> {
+    if taps.last().is_some_and(|(at, _)| now.duration_since(*at) > TAP_TIMEOUT) {
+        taps.clear();
+    }
+    taps.push((now, position_s));
+    if taps.len() < 4 {
+        return None;
+    }
+    let (first, last) = (taps[0], taps[taps.len() - 1]);
+    let beats = (taps.len() - 1) as f64;
+    let span_s =
+        if playing { last.1 - first.1 } else { last.0.duration_since(first.0).as_secs_f64() };
+    (span_s > 0.0).then(|| (60.0 * beats / span_s, last.1))
+}
+
+/// Put a control back to `default` when it is double-clicked. Returns whether
+/// the control's value changed this frame, by dragging or by the reset.
+fn reset_on_double_click(response: egui::Response, value: &mut f32, default: f32) -> bool {
+    if response.double_clicked() {
+        *value = default;
+        return true;
+    }
+    response.changed()
+}
+
+/// A horizontal level meter. `peak` is linear, 1.0 being full scale.
+fn meter(ui: &mut egui::Ui, peak: f32, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+
+    let db = 20.0 * peak.max(1e-6).log10();
+    let fraction = ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0);
+    if fraction <= 0.0 {
+        return;
+    }
+    let colour = if db >= 0.0 {
+        Color32::from_rgb(235, 70, 60)
+    } else if db >= -6.0 {
+        Color32::from_rgb(240, 200, 70)
+    } else {
+        Color32::from_rgb(80, 200, 120)
+    };
+    let filled =
+        Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * fraction, rect.bottom()));
+    painter.rect_filled(filled, 2.0, colour);
+}
+
+/// Seconds as `m:ss.t`.
+pub(crate) fn clock(seconds: f64) -> String {
+    let tenths = (seconds.max(0.0) * 10.0) as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{clock, engine_grid, next_pitch_range, pressed, semitones_of, tapped_tempo};
+
+    #[test]
+    fn the_engine_gets_the_same_grid_the_sidecar_holds() {
+        use djane_analysis::grid::{BarGrid, TempoMap, TempoSegment};
+        use djane_analysis::sidecar::{Sidecar, Source, TempoInfo};
+
+        let map = TempoMap {
+            segments: vec![
+                TempoSegment { start_s: 0.3, bpm: 120.0, beats: 40 },
+                TempoSegment { start_s: 20.3, bpm: 0.0001, beats: 0 }, // an empty stretch
+                TempoSegment { start_s: 20.4, bpm: 132.0, beats: 500 },
+            ],
+        };
+        let mut sidecar = Sidecar::new(Source { size: 1, mtime_s: 1, duration_s: 240.0 });
+        sidecar.grid = Some(BarGrid { beats_per_bar: 3, one_s: 1.3, edited_by_user: false });
+        sidecar.tempo = Some(TempoInfo { bpm: 132.0, map: map.clone() });
+
+        let grid = engine_grid(&sidecar).unwrap();
+        assert_eq!(grid.beats_per_bar, 3);
+        assert_eq!(grid.one_beat, 2);
+        for time in [-1.0, 0.3, 7.77, 20.2, 20.4, 100.0] {
+            let (ours, theirs) = (map.beat_position(time).unwrap(), grid.beat_position(time));
+            assert!((ours - theirs).abs() < 1e-9, "at {time}: {ours} vs {theirs}");
+        }
+        assert_eq!(grid.bar_position(1.3), 0.0);
+
+        // No grid in the sidecar, none for the engine.
+        let bare = Sidecar::new(Source { size: 1, mtime_s: 1, duration_s: 10.0 });
+        assert!(engine_grid(&bare).is_none());
+    }
+
+    #[test]
+    fn synced_decks_sound_in_step() {
+        // The whole chain: analyse two drum tracks at different tempi, hand
+        // their grids to the engine, sync one deck to the other, and check
+        // in the audio that comes out that the drum hits fall together.
+        use std::sync::Arc;
+
+        use djane_analysis::analyse::fill_in;
+        use djane_analysis::lattice::onsets;
+        use djane_analysis::onset::onset_envelope;
+        use djane_analysis::sidecar::{Sidecar, Source};
+        use djane_analysis::testsignal::drum_pattern;
+        use djane_engine::{Command, DeckId, Engine, Routing, Track};
+
+        const RATE: u32 = 44_100;
+        let analysed = |bpm: f64, first_one_s: f64| {
+            let samples = drum_pattern(bpm, first_one_s, 40.0, RATE).samples();
+            let mut sidecar = Sidecar::new(Source { size: 1, mtime_s: 1, duration_s: 40.0 });
+            fill_in(&mut sidecar, &samples, RATE);
+            let grid = engine_grid(&sidecar).expect("no grid found");
+            (Arc::new(Track { sample_rate: RATE, samples }), grid)
+        };
+        let (track_a, grid_a) = analysed(125.0, 2.0 * 60.0 / 125.0);
+        let (track_b, grid_b) = analysed(128.0, 0.3);
+
+        // Each deck on its own output pair, so they can be told apart.
+        let (mut engine, mut ctl) = Engine::new(RATE);
+        ctl.send(Command::SetRouting(Routing::TwoChannels));
+        ctl.send(Command::SetCurve(djane_engine::Curve::Cut));
+        for (deck, track, grid) in [(DeckId::A, track_a, &grid_a), (DeckId::B, track_b, &grid_b)] {
+            ctl.send(Command::Load { deck, track });
+            ctl.send(Command::SetGrid { deck, grid: Some(grid.clone()) });
+        }
+        let mut out: Vec<f32> = Vec::new();
+        let mut render = |engine: &mut Engine, seconds: f64| {
+            let mut block = vec![0.0f32; (seconds * RATE as f64) as usize * 4];
+            for chunk in block.chunks_mut(256 * 4) {
+                engine.process(chunk, 4);
+            }
+            out.extend_from_slice(&block);
+        };
+        ctl.send(Command::SetPlaying { deck: DeckId::A, playing: true });
+        render(&mut engine, 2.0);
+        ctl.send(Command::SetPlaying { deck: DeckId::B, playing: true });
+        render(&mut engine, 1.3);
+        ctl.send(Command::Sync { deck: DeckId::B });
+        render(&mut engine, 20.0);
+
+        // By the grids, the bars are together.
+        let shared = ctl.shared();
+        let bar_a = grid_a.bar_position(shared.deck(DeckId::A).position_s());
+        let bar_b = grid_b.bar_position(shared.deck(DeckId::B).position_s());
+        let apart = (bar_a - bar_b).rem_euclid(4.0).min((bar_b - bar_a).rem_euclid(4.0));
+        assert!(apart < 0.02, "bars apart by {apart} beats");
+
+        // By the audio: the strong hits of deck A, from five seconds on,
+        // each have a hit of deck B within a few milliseconds.
+        // (All of deck B's hits are candidates, weak ones too: the same hit
+        // need not come out equally strong on both decks.)
+        let hits = |channel: usize, at_least: f64| -> Vec<f64> {
+            let deck: Vec<f32> = out.chunks_exact(4).flat_map(|f| [f[channel], f[channel]]).collect();
+            let env = onset_envelope(&deck, RATE);
+            let curve = env.beat_curve();
+            onsets(&curve, &env)
+                .into_iter()
+                .filter(|o| o.weight > at_least && o.time_s > 5.0)
+                .map(|o| o.time_s)
+                .collect()
+        };
+        let (a, b) = (hits(0, 2.0), hits(2, 0.0));
+        assert!(a.len() > 20 && b.len() > 20, "{} and {} hits", a.len(), b.len());
+        let mut gaps: Vec<f64> = a
+            .iter()
+            .map(|t| b.iter().map(|u| (u - t).abs()).fold(f64::INFINITY, f64::min))
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        let median = gaps[gaps.len() / 2];
+        let most = gaps[gaps.len() * 9 / 10];
+        assert!(median < 0.004, "typical gap between the decks' hits: {:.1} ms", median * 1000.0);
+        assert!(most < 0.010, "nine in ten hits within {:.1} ms", most * 1000.0);
+    }
+
+    #[test]
+    fn a_drag_on_the_waveform_is_seen_from_press_to_release() {
+        // What mouse scratching relies on: the press is noticed in the
+        // frame it happens, the pointer is followed while the button is
+        // down (also outside the waveform), and the release is noticed.
+        use eframe::egui::{self, Event, PointerButton, RawInput, Sense, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut seen = (false, false, None);
+            let _ = ctx.run_ui(input, |ui| {
+                let (_, response) = ui.allocate_exact_size(vec2(400.0, 60.0), Sense::click_and_drag());
+                seen = (
+                    pressed(&response),
+                    response.is_pointer_button_down_on(),
+                    response.interact_pointer_pos().map(|p| p.x),
+                );
+            });
+            seen
+        };
+        let button = |down: bool, x: f32| Event::PointerButton {
+            pos: pos2(x, 30.0),
+            button: PointerButton::Primary,
+            pressed: down,
+            modifiers: Default::default(),
+        };
+        let moved = |x: f32, y: f32| Event::PointerMoved(pos2(x, y));
+
+        frame(vec![]);
+        frame(vec![moved(200.0, 30.0)]);
+        assert_eq!(frame(vec![button(true, 200.0)]), (true, true, Some(200.0)));
+        assert_eq!(frame(vec![moved(260.0, 30.0)]), (false, true, Some(260.0)));
+        // Off the waveform, even off its row: still held.
+        assert_eq!(frame(vec![moved(520.0, 200.0)]), (false, true, Some(520.0)));
+        assert_eq!(frame(vec![]), (false, true, Some(520.0)), "held still");
+        frame(vec![button(false, 520.0)]);
+        assert_eq!(frame(vec![]), (false, false, None), "let go");
+    }
+
+    #[test]
+    fn pitch_ranges_cycle_and_speed_gives_semitones() {
+        assert_eq!(next_pitch_range(8.0), 16.0);
+        assert_eq!(next_pitch_range(16.0), 50.0);
+        assert_eq!(next_pitch_range(50.0), 8.0);
+        assert_eq!(semitones_of(1.0), 0);
+        assert_eq!(semitones_of(1.03), 1); // nearer one semitone than none
+        assert_eq!(semitones_of(1.06), 1);
+        assert_eq!(semitones_of(0.94), -1);
+        assert_eq!(semitones_of(2.0), 12);
+        assert_eq!(semitones_of(0.0), 0);
+    }
+
+    #[test]
+    fn timed_buttons_act_when_the_mouse_button_goes_down() {
+        use eframe::egui::{self, Event, PointerButton, RawInput, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        // One frame with a single button: where the button is, whether it
+        // counts as pressed, and whether it counts as clicked.
+        let frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut seen = (pos2(0.0, 0.0), false, false);
+            let _ = ctx.run_ui(input, |ui| {
+                let response = ui.button("ONE");
+                seen = (response.rect.center(), pressed(&response), response.clicked());
+            });
+            seen
+        };
+        let button = |pressed: bool, pos| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+
+        let (at, ..) = frame(vec![]); // lays the button out
+        let steps = [
+            frame(vec![Event::PointerMoved(at)]),
+            frame(vec![button(true, at)]), // the mouse button goes down
+            frame(vec![]),                 // … is held …
+            frame(vec![button(false, at)]), // … and comes back up
+        ];
+        let on_press: Vec<bool> = steps.iter().map(|s| s.1).collect();
+        let on_click: Vec<bool> = steps.iter().map(|s| s.2).collect();
+        assert_eq!(on_press, [false, true, false, false]);
+        assert_eq!(on_click, [false, false, false, true]);
+    }
+
+    #[test]
+    fn four_taps_give_a_tempo() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut taps = Vec::new();
+        // Tapping every 500 ms while the track moves 0.52 s per tap (it is
+        // pitched up 4 %): the track's own tempo is 60 / 0.52.
+        assert_eq!(tapped_tempo(&mut taps, at(0), 10.00, true), None);
+        assert_eq!(tapped_tempo(&mut taps, at(500), 10.52, true), None);
+        assert_eq!(tapped_tempo(&mut taps, at(1000), 11.04, true), None);
+        let (bpm, one) = tapped_tempo(&mut taps, at(1500), 11.56, true).unwrap();
+        assert!((bpm - 60.0 / 0.52).abs() < 1e-6, "{bpm}");
+        assert_eq!(one, 11.56);
+        // A fifth tap refines it.
+        let (bpm, _) = tapped_tempo(&mut taps, at(2000), 12.08, true).unwrap();
+        assert!((bpm - 60.0 / 0.52).abs() < 1e-6);
+
+        // After a pause, counting starts again.
+        assert_eq!(tapped_tempo(&mut taps, at(9000), 20.0, true), None);
+        assert_eq!(taps.len(), 1);
+    }
+
+    #[test]
+    fn taps_on_a_stopped_deck_go_by_the_clock() {
+        let start = Instant::now();
+        let mut taps = Vec::new();
+        let mut result = None;
+        for n in 0..4 {
+            result = tapped_tempo(&mut taps, start + Duration::from_millis(n * 600), 3.0, false);
+        }
+        let (bpm, one) = result.unwrap();
+        assert!((bpm - 100.0).abs() < 1e-6, "{bpm}");
+        assert_eq!(one, 3.0);
+    }
+
+    #[test]
+    fn the_font_has_every_special_character_the_window_uses() {
+        use eframe::egui::{Color32, Context, FontId, RawInput};
+
+        // A character the font lacks is drawn as a stand-in box. Find out
+        // what that box looks like from a character no font has, then make
+        // sure none of ours comes out as it.
+        let ctx = Context::default();
+        let _ = ctx.run_ui(RawInput::default(), |_| {});
+        let drawn = |c: char| {
+            ctx.fonts_mut(|fonts| {
+                let galley = fonts.layout_no_wrap(c.to_string(), FontId::proportional(14.0), Color32::WHITE);
+                let glyph = &galley.rows[0].row.glyphs[0];
+                (glyph.uv_rect.min, glyph.uv_rect.max)
+            })
+        };
+        let stand_in = drawn('\u{E123}');
+        assert_ne!(drawn('A'), stand_in, "the check itself is broken");
+
+        let mut needed: String = "▶⏸🎧◀½×÷–…·⌘".into();
+        for key in djane_analysis::key::Key::all() {
+            needed.push_str(&key.name());
+        }
+        let missing: String =
+            needed.chars().filter(|&c| c != ' ' && drawn(c) == stand_in).collect();
+        assert!(missing.is_empty(), "the font has no glyph for: {missing}");
+    }
+
+    #[test]
+    fn clock_format() {
+        assert_eq!(clock(0.0), "0:00.0");
+        assert_eq!(clock(59.96), "0:59.9");
+        assert_eq!(clock(61.5), "1:01.5");
+        assert_eq!(clock(600.0), "10:00.0");
+        assert_eq!(clock(-3.0), "0:00.0");
+    }
+}

@@ -1,0 +1,235 @@
+//! Background analysis: tempo, beat grid and key for tracks that do not
+//! have a sidecar yet, worked through one at a time on a low-priority thread
+//! so that playback is never disturbed.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use djane_analysis::analyse::analyse_file;
+use djane_analysis::sidecar::{Sidecar, Store};
+
+/// What the lists show about a track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub bpm: Option<f64>,
+    /// Camelot code, such as "8A".
+    pub key: Option<String>,
+}
+
+impl Summary {
+    fn of(sidecar: &Sidecar) -> Summary {
+        Summary {
+            bpm: sidecar.tempo.as_ref().map(|t| t.bpm),
+            key: sidecar.key.as_ref().map(|k| k.camelot.clone()),
+        }
+    }
+}
+
+pub enum Status<'a> {
+    /// Not asked about yet.
+    Unknown,
+    /// Waiting for, or in, analysis.
+    Pending,
+    Done(&'a Summary),
+    /// The file is missing or could not be decoded.
+    Failed,
+}
+
+enum State {
+    Pending,
+    Done(Summary),
+    Failed,
+}
+
+pub struct Analyser {
+    store: Store,
+    jobs: Sender<PathBuf>,
+    results: Receiver<(PathBuf, Result<Sidecar, String>)>,
+    /// Summaries of sidecars found on disk by [`Analyser::learn_existing`].
+    found: Receiver<(PathBuf, Summary)>,
+    found_tx: Sender<(PathBuf, Summary)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    states: HashMap<PathBuf, State>,
+}
+
+impl Analyser {
+    /// `wake` is called from the worker thread whenever a result is ready.
+    pub fn new(store: Store, wake: impl Fn() + Send + Sync + 'static) -> Analyser {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (jobs, job_queue) = channel::<PathBuf>();
+        let (result_tx, results) = channel();
+        let (found_tx, found) = channel();
+        let worker_store = store.clone();
+        let worker_wake = wake.clone();
+        std::thread::spawn(move || {
+            lower_priority();
+            for path in job_queue {
+                let result = analyse_file(&worker_store, &path, false).map_err(|e| format!("{e:#}"));
+                if result_tx.send((path, result)).is_err() {
+                    break; // the app is closing
+                }
+                worker_wake();
+            }
+        });
+        Analyser { store, jobs, results, found, found_tx, wake, states: HashMap::new() }
+    }
+
+    /// Read the sidecars these tracks already have, in the background, so
+    /// that their tempo and key can be shown and searched. Nothing is
+    /// analysed and nothing is written.
+    pub fn learn_existing(&self, paths: Vec<PathBuf>) {
+        let (store, found, wake) = (self.store.clone(), self.found_tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            lower_priority();
+            for path in paths {
+                if let Some(sidecar) = store.read(&path).filter(Sidecar::is_complete)
+                    && found.send((path, Summary::of(&sidecar))).is_err()
+                {
+                    return; // the app is closing
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Make sure this track's tempo and key are known or on their way.
+    pub fn want(&mut self, path: &Path) {
+        if self.states.contains_key(path) {
+            return;
+        }
+        let state = match self.store.read(path) {
+            Some(sidecar) if sidecar.is_complete() => State::Done(Summary::of(&sidecar)),
+            _ if !path.exists() => State::Failed,
+            _ => {
+                // The worker only stops when the app closes.
+                let _ = self.jobs.send(path.to_path_buf());
+                State::Pending
+            }
+        };
+        self.states.insert(path.to_path_buf(), state);
+    }
+
+    /// Take in finished analyses. Call once per frame. Returns whether
+    /// anything new has become known.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((path, result)) = self.results.try_recv() {
+            let state = match result {
+                Ok(sidecar) => State::Done(Summary::of(&sidecar)),
+                Err(_) => State::Failed,
+            };
+            self.states.insert(path, state);
+            changed = true;
+        }
+        while let Ok((path, summary)) = self.found.try_recv() {
+            // What is already known is at least as fresh.
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.states.entry(path) {
+                slot.insert(State::Done(summary));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Record a sidecar that came from elsewhere: a deck load, or an edit.
+    pub fn note(&mut self, path: &Path, sidecar: &Sidecar) {
+        self.states.insert(path.to_path_buf(), State::Done(Summary::of(sidecar)));
+    }
+
+    pub fn status(&self, path: &Path) -> Status<'_> {
+        match self.states.get(path) {
+            None => Status::Unknown,
+            Some(State::Pending) => Status::Pending,
+            Some(State::Done(summary)) => Status::Done(summary),
+            Some(State::Failed) => Status::Failed,
+        }
+    }
+
+    pub fn pending(&self) -> usize {
+        self.states.values().filter(|s| matches!(s, State::Pending)).count()
+    }
+}
+
+/// Ask the system to run this thread behind interactive work.
+fn lower_priority() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the scheduling class of the calling thread only; both
+    // arguments are valid constants for this call.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: with `who` 0 this changes the nice value of the calling
+    // thread only; it has no memory-safety implications.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn wait_until(analyser: &mut Analyser, done: impl Fn(&Analyser) -> bool) {
+        let started = Instant::now();
+        while !done(analyser) {
+            assert!(started.elapsed() < Duration::from_secs(60), "analysis did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+            analyser.poll();
+        }
+    }
+
+    #[test]
+    fn tracks_are_analysed_in_the_background_and_then_known_at_once() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/tests/analyser");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("drums.mp3");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../djane-analysis/tests/fixtures/drums-125-a-minor.mp3");
+        std::fs::copy(fixture, &track).unwrap();
+
+        let mut analyser = Analyser::new(Store::default(), || {});
+        assert!(matches!(analyser.status(&track), Status::Unknown));
+        analyser.want(&track);
+        assert!(matches!(analyser.status(&track), Status::Pending));
+        assert_eq!(analyser.pending(), 1);
+
+        wait_until(&mut analyser, |a| a.pending() == 0);
+        let Status::Done(summary) = analyser.status(&track) else {
+            panic!("not analysed");
+        };
+        assert!((summary.bpm.unwrap() - 125.0).abs() < 0.05);
+        assert_eq!(summary.key.as_deref(), Some("8A"));
+        assert!(Store::beside(&track).exists(), "the sidecar was written next to the track");
+
+        // A new start reads the sidecar instead of analysing again.
+        let mut fresh = Analyser::new(Store::default(), || {});
+        fresh.want(&track);
+        assert!(matches!(fresh.status(&track), Status::Done(_)));
+
+        // Existing sidecars can also be picked up in bulk, without asking
+        // for analysis: tracks that have none stay unknown.
+        let mut bulk = Analyser::new(Store::default(), || {});
+        let unanalysed = dir.join("other.mp3");
+        std::fs::copy(&track, &unanalysed).unwrap();
+        bulk.learn_existing(vec![track.clone(), unanalysed.clone()]);
+        wait_until(&mut bulk, |a| matches!(a.status(&track), Status::Done(_)));
+        assert!(matches!(bulk.status(&unanalysed), Status::Unknown));
+        assert!(!Store::beside(&unanalysed).exists());
+
+        // A missing file is marked as such and not queued.
+        let missing = dir.join("gone.mp3");
+        fresh.want(&missing);
+        assert!(matches!(fresh.status(&missing), Status::Failed));
+        assert_eq!(fresh.pending(), 0);
+    }
+}

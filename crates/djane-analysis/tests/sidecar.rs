@@ -1,0 +1,283 @@
+//! Analysis of a real MP3 file end to end, and the life of its sidecar.
+//!
+//! The fixture `drums-125-a-minor.mp3` is generated audio (see
+//! `examples/fixture_pcm.rs`): drums at 125 BPM, the first ONE two beats in,
+//! over chords in A minor.
+
+use std::path::{Path, PathBuf};
+
+use djane_analysis::analyse::{KEY_ALGORITHM, RHYTHM_ALGORITHM, analyse_file};
+use djane_analysis::grid::{BarGrid, TempoMap};
+use djane_analysis::key::{Key, KeyInfo};
+use djane_analysis::sidecar::{Sidecar, Source, Store, TempoInfo};
+
+/// A fresh folder holding a copy of the fixture.
+fn workspace(name: &str) -> (PathBuf, PathBuf) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let track = dir.join("Drums in A minor.mp3");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drums-125-a-minor.mp3");
+    std::fs::copy(fixture, &track).unwrap();
+    (dir, track)
+}
+
+fn store() -> Store {
+    Store::default()
+}
+
+fn on_disk(track: &Path) -> Sidecar {
+    serde_json::from_str(&std::fs::read_to_string(Store::beside(track)).unwrap()).unwrap()
+}
+
+#[test]
+fn the_sidecar_sits_hidden_next_to_the_track() {
+    assert_eq!(
+        Store::beside(Path::new("/music/House/Song.mp3")),
+        Path::new("/music/House/.Song.mp3.djane.json")
+    );
+}
+
+#[test]
+fn an_mp3_is_analysed_and_the_result_written() {
+    let (_dir, track) = workspace("analyse");
+    let sidecar = analyse_file(&store(), &track, false).unwrap();
+
+    let tempo = sidecar.tempo.as_ref().expect("no tempo");
+    assert!((tempo.bpm - 125.0).abs() < 0.05, "{}", tempo.bpm);
+    assert_eq!(tempo.map.segments.len(), 1);
+
+    // The grid is on the kicks, and the ONE is the third beat of the file.
+    let period = 60.0 / 125.0;
+    let grid = sidecar.grid.as_ref().expect("no grid");
+    let beat = tempo.map.nearest_beat(2.0 * period).unwrap();
+    assert!((tempo.map.beat_time(beat).unwrap() - 2.0 * period).abs() < 0.008);
+    assert_eq!(grid.beat_in_bar(&tempo.map, beat), 0);
+    assert!(!grid.edited_by_user);
+
+    let key = sidecar.key.as_ref().expect("no key");
+    assert_eq!((key.name.as_str(), key.camelot.as_str()), ("A minor", "8A"));
+
+    assert_eq!(sidecar.analysis.rhythm.as_deref(), Some(RHYTHM_ALGORITHM));
+    assert_eq!(sidecar.analysis.key.as_deref(), Some(KEY_ALGORITHM));
+    assert!(sidecar.analysis.confidence > 0.9);
+    assert!((sidecar.source.duration_s - 24.0).abs() < 0.01);
+    assert!(sidecar.gain_db.is_some());
+    assert!(sidecar.is_complete());
+
+    // What is on disk is what was returned, and it reads like the plan says.
+    assert_eq!(on_disk(&track), sidecar);
+    let text = std::fs::read_to_string(Store::beside(&track)).unwrap();
+    for part in ["\"version\": 1", "\"segments\"", "\"beats_per_bar\": 4", "\"camelot\": \"8A\""] {
+        assert!(text.contains(part), "{part} missing from:\n{text}");
+    }
+}
+
+#[test]
+fn a_complete_sidecar_is_used_as_it_is() {
+    let (_dir, track) = workspace("reuse");
+    let mut sidecar = analyse_file(&store(), &track, false).unwrap();
+
+    // Mark the file on disk; if the next call analysed again, the mark
+    // would be gone.
+    sidecar.gain_db = Some(-1.25);
+    store().write(&track, &sidecar).unwrap();
+    assert_eq!(analyse_file(&store(), &track, false).unwrap().gain_db, Some(-1.25));
+
+    // Asking for a fresh analysis replaces it.
+    let fresh = analyse_file(&store(), &track, true).unwrap();
+    assert_ne!(fresh.gain_db, Some(-1.25));
+    assert!((fresh.tempo.unwrap().bpm - 125.0).abs() < 0.05);
+}
+
+#[test]
+fn the_users_corrections_survive_fresh_analysis_and_a_changed_file() {
+    let (_dir, track) = workspace("edits");
+    let mut sidecar = analyse_file(&store(), &track, false).unwrap();
+
+    // The user sets their own grid and key.
+    let own_map = TempoMap::steady(62.5, 0.1, 24.0);
+    sidecar.tempo = Some(TempoInfo { bpm: 62.5, map: own_map.clone() });
+    sidecar.grid = Some(BarGrid { beats_per_bar: 3, one_s: 1.06, edited_by_user: true });
+    sidecar.key = Some(KeyInfo::new(Key { tonic: 0, minor: false }, 1.0, true));
+    store().write(&track, &sidecar).unwrap();
+
+    let fresh = analyse_file(&store(), &track, true).unwrap();
+    assert_eq!(fresh.tempo.as_ref().unwrap().map, own_map);
+    assert_eq!(fresh.grid.as_ref().unwrap().beats_per_bar, 3);
+    assert_eq!(fresh.key.as_ref().unwrap().camelot, "8B");
+
+    // The file is retagged: its size changes. The corrections stay; had
+    // they not been corrections, they would be measured again.
+    let mut bytes = std::fs::read(&track).unwrap();
+    bytes.extend_from_slice(&[0u8; 128]);
+    std::fs::write(&track, bytes).unwrap();
+    let after = analyse_file(&store(), &track, false).unwrap();
+    assert_eq!(after.tempo.as_ref().unwrap().map, own_map);
+    assert_eq!(after.key.as_ref().unwrap().camelot, "8B");
+    assert_eq!(after.source.size, std::fs::metadata(&track).unwrap().len());
+}
+
+#[test]
+fn a_changed_file_without_corrections_is_analysed_again() {
+    let (_dir, track) = workspace("changed");
+    let mut sidecar = analyse_file(&store(), &track, false).unwrap();
+    sidecar.tempo.as_mut().unwrap().bpm = 99.0;
+    store().write(&track, &sidecar).unwrap();
+
+    let mut bytes = std::fs::read(&track).unwrap();
+    bytes.extend_from_slice(&[0u8; 128]);
+    std::fs::write(&track, bytes).unwrap();
+
+    let again = analyse_file(&store(), &track, false).unwrap();
+    assert!((again.tempo.unwrap().bpm - 125.0).abs() < 0.05);
+}
+
+#[test]
+fn a_damaged_sidecar_is_replaced() {
+    let (_dir, track) = workspace("damaged");
+    std::fs::write(Store::beside(&track), "{ this is not json").unwrap();
+    assert!(store().read(&track).is_none());
+    let sidecar = analyse_file(&store(), &track, false).unwrap();
+    assert!(sidecar.is_complete());
+    assert_eq!(on_disk(&track), sidecar);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_music_folder_uses_the_fallback_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, track) = workspace("readonly");
+    let fallback = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("readonly-fallback");
+    let _ = std::fs::remove_dir_all(&fallback);
+    let with_fallback = Store { fallback_dir: Some(fallback.clone()) };
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = analyse_file(&with_fallback, &track, false);
+    let without = analyse_file(&store(), &track, false);
+    let reread = with_fallback.read(&track);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sidecar = result.unwrap();
+    assert!(!Store::beside(&track).exists());
+    assert_eq!(std::fs::read_dir(&fallback).unwrap().count(), 1);
+    assert_eq!(reread, Some(sidecar));
+    assert!(without.is_err(), "with nowhere to write, the failure is reported");
+}
+
+#[test]
+fn a_track_without_a_beat_is_not_analysed_over_and_over() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-beat");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let track = dir.join("sine.mp3");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sine-1k-stereo-44100.mp3");
+    std::fs::copy(fixture, &track).unwrap();
+
+    let sidecar = analyse_file(&store(), &track, false).unwrap();
+    assert!(sidecar.tempo.is_none() && sidecar.grid.is_none());
+    assert_eq!(sidecar.analysis.rhythm.as_deref(), Some(RHYTHM_ALGORITHM));
+    assert!(sidecar.is_complete());
+}
+
+/// A sidecar for a 60-second track with a steady 120 BPM grid: beats at
+/// 0.25, 0.75, …; the ONE at 0.25.
+fn sixty_seconds_at_120() -> Sidecar {
+    let mut sidecar = Sidecar::new(Source { size: 1, mtime_s: 1, duration_s: 60.0 });
+    let map = TempoMap::steady(120.0, 0.25, 60.0);
+    sidecar.tempo = Some(TempoInfo { bpm: 120.0, map });
+    sidecar.grid = Some(BarGrid { beats_per_bar: 4, one_s: 0.25, edited_by_user: false });
+    sidecar.analysis.rhythm = Some(RHYTHM_ALGORITHM.into());
+    sidecar
+}
+
+fn beats(sidecar: &Sidecar, count: usize) -> Vec<f64> {
+    sidecar.tempo.as_ref().unwrap().map.beat_times().take(count).map(|t| (t * 1000.0).round() / 1000.0).collect()
+}
+
+fn bar_positions(sidecar: &Sidecar, count: usize) -> Vec<u32> {
+    let (tempo, grid) = (sidecar.tempo.as_ref().unwrap(), sidecar.grid.as_ref().unwrap());
+    (0..count).map(|b| grid.beat_in_bar(&tempo.map, b)).collect()
+}
+
+#[test]
+fn setting_the_one_snaps_to_the_nearest_beat() {
+    let mut s = sixty_seconds_at_120();
+    assert_eq!(bar_positions(&s, 6), [0, 1, 2, 3, 0, 1]);
+    assert!(s.set_one(1.3)); // nearest beat: 1.25, the third
+    assert_eq!(s.grid.as_ref().unwrap().one_s, 1.25);
+    assert_eq!(bar_positions(&s, 6), [2, 3, 0, 1, 2, 3]);
+    assert!(s.grid_is_edited());
+    assert!(!s.needs_rhythm());
+}
+
+#[test]
+fn shifting_the_grid_moves_beats_and_one_together() {
+    let mut s = sixty_seconds_at_120();
+    assert!(s.shift_grid(0.01));
+    assert_eq!(beats(&s, 3), [0.26, 0.76, 1.26]);
+    assert_eq!(bar_positions(&s, 5), [0, 1, 2, 3, 0]);
+
+    // Shifted back past the start of the track, the grid still begins at
+    // the first beat that is inside the track.
+    assert!(s.shift_grid(-0.3));
+    assert_eq!(beats(&s, 3), [0.46, 0.96, 1.46]);
+    assert_eq!(s.tempo.as_ref().unwrap().map.beat_count(), 120);
+
+    let mut s = sixty_seconds_at_120();
+    assert!(s.shift_grid_half_a_beat());
+    assert_eq!(beats(&s, 3), [0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn doubling_and_halving_the_tempo() {
+    let mut s = sixty_seconds_at_120();
+    assert!(s.double_tempo());
+    assert_eq!(s.tempo.as_ref().unwrap().bpm, 240.0);
+    assert_eq!(beats(&s, 3), [0.25, 0.5, 0.75]);
+    assert_eq!(s.grid.as_ref().unwrap().one_s, 0.25);
+
+    let mut s = sixty_seconds_at_120();
+    assert!(s.halve_tempo());
+    assert_eq!(s.tempo.as_ref().unwrap().bpm, 60.0);
+    assert_eq!(beats(&s, 3), [0.25, 1.25, 2.25]);
+
+    // With the ONE on a beat that halving would drop, the other beats go.
+    let mut s = sixty_seconds_at_120();
+    s.set_one(0.75);
+    assert!(s.halve_tempo());
+    assert_eq!(beats(&s, 3), [0.75, 1.75, 2.75]);
+    assert_eq!(s.grid.as_ref().unwrap().one_s, 0.75);
+    assert_eq!(bar_positions(&s, 5), [0, 1, 2, 3, 0]);
+}
+
+#[test]
+fn a_tapped_tempo_replaces_the_grid() {
+    let mut s = sixty_seconds_at_120();
+    s.set_beats_per_bar(3);
+    assert!(s.set_steady_tempo(100.0, 12.3));
+    let tempo = s.tempo.as_ref().unwrap();
+    assert_eq!((tempo.bpm, tempo.map.segments.len()), (100.0, 1));
+    // One of the beats is at 12.3 s, and it is the ONE; three to the bar stays.
+    let beat = tempo.map.nearest_beat(12.3).unwrap();
+    assert!((tempo.map.beat_time(beat).unwrap() - 12.3).abs() < 1e-9);
+    assert_eq!(s.grid.as_ref().unwrap().beat_in_bar(&tempo.map, beat), 0);
+    assert_eq!(s.grid.as_ref().unwrap().beats_per_bar, 3);
+    assert!(!s.set_steady_tempo(5.0, 0.0), "an absurd tempo is refused");
+
+    // It also gives a grid to a track that had none.
+    let mut bare = Sidecar::new(Source { size: 1, mtime_s: 1, duration_s: 30.0 });
+    assert!(!bare.set_one(1.0) && !bare.shift_grid(0.1) && !bare.double_tempo());
+    assert!(bare.set_steady_tempo(90.0, 0.5));
+    assert!(bare.grid_is_edited());
+}
+
+#[test]
+fn a_key_set_by_hand_is_kept() {
+    let mut s = sixty_seconds_at_120();
+    assert!(s.needs_key());
+    s.set_key(Key { tonic: 9, minor: true });
+    assert!(s.key_is_edited() && !s.needs_key());
+    assert_eq!(s.key.as_ref().unwrap().camelot, "8A");
+}

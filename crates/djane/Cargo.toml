@@ -1,0 +1,21 @@
+[package]
+name = "djane"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+djane-analysis = { version = "0.1.0", path = "../djane-analysis" }
+djane-audio = { version = "0.1.0", path = "../djane-audio" }
+djane-engine = { version = "0.1.0", path = "../djane-engine" }
+djane-library = { version = "0.1.0", path = "../djane-library" }
+eframe = "0.35.0"
+libc = "0.2.192"
+rfd = "0.18.0"
+
+[features]
+# Build with the OpenGL renderer and eframe's screenshot hook: running with
+# EFRAME_SCREENSHOT_TO=<file.png> then saves the window's first frames and exits.
+screenshot = ["eframe/glow", "eframe/__screenshot"]

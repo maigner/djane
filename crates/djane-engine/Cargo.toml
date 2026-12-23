@@ -1,0 +1,9 @@
+[package]
+name = "djane-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rtrb = "0.4.1"
+signalsmith-stretch = "0.1.3"

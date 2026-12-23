@@ -1,0 +1,90 @@
+//! Where djane keeps its files, and the settings file.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::scan::write_atomically;
+
+/// The folders djane writes to.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    /// Settings.
+    pub config_dir: PathBuf,
+    /// Playlists.
+    pub data_dir: PathBuf,
+    /// Things that can be rebuilt, such as the library index.
+    pub cache_dir: PathBuf,
+}
+
+impl Paths {
+    /// The standard places for this system, for example
+    /// `~/Library/Application Support/djane` on macOS and `~/.config/djane`,
+    /// `~/.local/share/djane` and `~/.cache/djane` on Linux.
+    pub fn standard() -> Result<Paths> {
+        let dirs = ProjectDirs::from("", "", "djane")
+            .context("cannot determine the home folder for djane's settings")?;
+        Ok(Paths {
+            config_dir: dirs.config_dir().to_path_buf(),
+            data_dir: dirs.data_dir().to_path_buf(),
+            cache_dir: dirs.cache_dir().to_path_buf(),
+        })
+    }
+
+    /// Everything in one folder of the caller's choosing.
+    pub fn all_in(dir: &Path) -> Paths {
+        Paths { config_dir: dir.into(), data_dir: dir.into(), cache_dir: dir.into() }
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.config_dir.join("settings.toml")
+    }
+
+    pub fn library_index(&self) -> PathBuf {
+        self.cache_dir.join("library-index.json")
+    }
+
+    /// The playlist file of a deck; `deck` is "a" or "b".
+    pub fn playlist(&self, deck: &str) -> PathBuf {
+        self.data_dir.join(format!("playlist-{}.m3u8", deck.to_lowercase()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The folder the library is built from.
+    pub music_folder: Option<PathBuf>,
+    /// Whether the decks start with key-lock switched on.
+    pub key_lock: bool,
+    /// "high" for the better-sounding key-lock, "light" for the one that
+    /// takes about half the processing power.
+    pub key_lock_quality: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { music_folder: None, key_lock: true, key_lock_quality: "high".into() }
+    }
+}
+
+impl Settings {
+    /// Read the settings file. A missing file means default settings; a file
+    /// that cannot be understood is an error, so that it is not silently
+    /// overwritten with defaults.
+    pub fn load(file: &Path) -> Result<Settings> {
+        match std::fs::read_to_string(file) {
+            Ok(text) => toml::from_str(&text)
+                .with_context(|| format!("the settings file {} is not valid", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", file.display())),
+        }
+    }
+
+    pub fn save(&self, file: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self).context("cannot encode the settings")?;
+        write_atomically(file, &text)
+    }
+}
