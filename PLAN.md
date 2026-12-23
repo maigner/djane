@@ -13,8 +13,8 @@ Status: milestones 0 and 1 are done and confirmed at the hardware, except for th
 KP3 checks (waiting for the KP3) and the 30-minute run. Milestone 2 is done and
 confirmed by hand. Milestone 3 is done and confirmed by hand, except for the key
 check, which is put off. Milestones 4 and 5 are done and confirmed by hand.
-Milestone 6 is built and tested as far as it can be without a hand on the
-touchpad; its hands-on checks are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
+Milestone 6 is done: scratching is confirmed by hand, a few nudge checks are
+still open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
 that those checks settle before anything is built on them.
 
 ---
@@ -877,25 +877,28 @@ scratch (it now goes back to where it would have been), and two-finger
 scrolling had no noticeable effect (it bent the speed by about 2 % for a
 fraction of a second; it now moves the deck by 2 ms per point scrolled).
 
-Open, needs a hand on the touchpad and ears:
+Scratching confirmed by hand (2026-12-23), by mouse drag and by two fingers up
+and down on the trackpad.
 
 - [x] Press and drag on the zoomed waveform: the waveform follows the pointer,
       and the sound follows without zipper noise, forward and backward, slowly
       and fast.
-- [ ] Is the 40 ms between hand and sound acceptable? (It can be shortened at
+- [x] Is the 40 ms between hand and sound acceptable? (It can be shortened at
       the risk of roughness when the window draws slowly.)
-- [ ] Letting go resumes cleanly, on a playing deck and on a stopped one.
-- [ ] The same with KEY on and the pitch control away from zero.
-- [ ] After SYNC (with or without Hold), scratch a deck and let go: it is back
+- [x] Letting go resumes cleanly, on a playing deck and on a stopped one.
+- [x] The same with KEY on and the pitch control away from zero.
+- [x] After SYNC (with or without Hold), scratch a deck and let go: it is back
       in step at once, without a click.
-- [ ] A deck that is not in step with the other carries on from where it was
+- [x] A deck that is not in step with the other carries on from where it was
       let go.
+Still open (the nudge was reworked after the first try and not tried again):
+
 - [ ] Two-finger scrolling over the zoomed waveform nudges: direction and
       strength feel right, the deck follows the fingers and stops when they
       stop. On a stopped deck it moves the playhead. (The first version worked
       but took long to catch up after letting go; reworked.)
 - [ ] With Hold on, a nudge stays where it is put.
-- [ ] Two fingers up and down over the zoomed waveform scratch: the record is
+- [x] Two fingers up and down over the zoomed waveform scratch: the record is
       grabbed when the fingers start to move, follows them, is held while they
       rest, and is let go when they lift. Does 4 ms per point feel right, and is
       up the right way round?
