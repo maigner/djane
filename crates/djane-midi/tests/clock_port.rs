@@ -1,0 +1,256 @@
+//! The MIDI clock end to end: an engine playing a deck in real time, the
+//! clock's thread, and a virtual MIDI port standing in for the sampler.
+//!
+//! These tests need the system's MIDI service. Where there is none they
+//! report that and pass. They measure real time, so their limits are wide
+//! enough for a busy machine; `djane-cli clock-test` is the fine measure.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use djane_engine::{BeatGrid, Command, Controller, DeckId, Engine, GridSegment, Track, now_ns};
+use djane_midi::{ClockOut, MasterChoice, Transport};
+use midir::os::unix::VirtualInput;
+use midir::{Ignore, MidiInput, MidiInputConnection};
+
+const RATE: u32 = 44_100;
+const BUFFER: usize = 256;
+/// The deck plays a 120 BPM track at 1.05×: 2.1 beats a second.
+const SPEED: f64 = 1.05;
+const BEATS_PER_SECOND: f64 = 2.1;
+const TICK_S: f64 = 1.0 / BEATS_PER_SECOND / 24.0;
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn my_turn() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What arrived, and when on the clock of `now_ns`.
+type Received = Arc<Mutex<Vec<(u64, u8)>>>;
+
+/// A virtual MIDI port that plays the part of the sampler: it notes what
+/// it is sent. `None` if the system has no MIDI service.
+fn sampler(name: &str) -> Option<(MidiInputConnection<()>, Received)> {
+    let mut input = match MidiInput::new("djane test sampler") {
+        Ok(input) => input,
+        Err(e) => {
+            eprintln!("skipped: no MIDI service ({e})");
+            return None;
+        }
+    };
+    input.ignore(Ignore::None);
+    let received: Received = Arc::default();
+    let sink = received.clone();
+    let port = input.create_virtual(
+        name,
+        move |_, bytes, _| {
+            let at = now_ns();
+            sink.lock().unwrap().extend(bytes.iter().map(|b| (at, *b)));
+        },
+        (),
+    );
+    match port {
+        Ok(port) => Some((port, received)),
+        Err(e) => {
+            eprintln!("skipped: cannot create a virtual MIDI port ({e})");
+            None
+        }
+    }
+}
+
+/// An engine kept running in real time by a thread of its own, the way an
+/// audio device would, with deck A playing from `started_ns` on.
+struct Player {
+    ctl: Controller,
+    /// When the deck's first beat (a ONE) is heard.
+    started_ns: u64,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Player {
+    fn start() -> Player {
+        let (mut engine, mut ctl) = Engine::new(RATE);
+        let track = Arc::new(Track { sample_rate: RATE, samples: vec![0.0; RATE as usize * 2 * 60] });
+        let grid =
+            BeatGrid::new(vec![GridSegment { start_s: 0.0, period_s: 0.5, beats: 4000 }], 4, 0).unwrap();
+        ctl.send(Command::Load { deck: DeckId::A, track });
+        ctl.send(Command::SetGrid { deck: DeckId::A, grid: Some(Arc::new(grid)) });
+        ctl.send(Command::SetSpeed { deck: DeckId::A, speed: SPEED });
+        let mut out = vec![0.0f32; BUFFER * 2];
+        engine.process(&mut out, 2);
+        ctl.send(Command::SetPlaying { deck: DeckId::A, playing: true });
+
+        // Buffers are computed 20 ms before they are heard.
+        let started_ns = now_ns() + 100_000_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut frames = 0u64;
+            while !stopped.load(Ordering::Relaxed) {
+                let heard_ns = started_ns + frames * 1_000_000_000 / RATE as u64;
+                let compute_at = heard_ns.saturating_sub(20_000_000);
+                let now = now_ns();
+                if now < compute_at {
+                    std::thread::sleep(Duration::from_nanos(compute_at - now));
+                }
+                engine.set_heard_time(Some(heard_ns));
+                engine.process(&mut out, 2);
+                frames += BUFFER as u64;
+            }
+        });
+        Player { ctl, started_ns, stop, thread: Some(thread) }
+    }
+
+    /// How far `ns` is from the nearest ONE of the deck, in seconds.
+    fn off_the_one_s(&self, ns: u64) -> f64 {
+        let bars = (ns as f64 - self.started_ns as f64) / 1e9 * BEATS_PER_SECOND / 4.0;
+        (bars - bars.round()) * 4.0 / BEATS_PER_SECOND
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(8), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn times_of(received: &Received, byte: u8) -> Vec<u64> {
+    received.lock().unwrap().iter().filter(|(_, b)| *b == byte).map(|(t, _)| *t).collect()
+}
+
+#[test]
+fn the_sampler_gets_even_ticks_and_start_on_the_one() {
+    let _turn = my_turn();
+    let name = format!("Test sampler {}", std::process::id());
+    let Some((port, received)) = sampler(&name) else {
+        return;
+    };
+    let player = Player::start();
+    let mut clock = ClockOut::start(player.ctl.shared().clone());
+
+    // Not chosen yet: the clock runs, but sends nowhere.
+    clock.refresh_ports();
+    assert!(clock.available_ports().contains(&name));
+    wait_until("the clock to find the tempo", || clock.status().bpm.is_some());
+    assert!(received.lock().unwrap().is_empty());
+    assert_eq!(clock.status().master, Some(DeckId::A));
+    assert!((clock.status().bpm.unwrap() - 126.0).abs() < 0.01);
+
+    clock.set_ports(vec![name.clone()]);
+    assert!(clock.refresh_ports());
+    assert_eq!(clock.open_ports(), [name.clone()]);
+    assert!(clock.error.is_none(), "{:?}", clock.error);
+
+    // Three seconds of ticks.
+    std::thread::sleep(Duration::from_secs(3));
+    let ticks = times_of(&received, 0xF8);
+    assert!(received.lock().unwrap().iter().all(|(_, b)| *b == 0xF8), "nothing but ticks so far");
+    let gaps: Vec<f64> = ticks.windows(2).map(|w| (w[1] - w[0]) as f64 / 1e9).collect();
+    let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+    let worst = gaps.iter().map(|g| (g - TICK_S).abs()).fold(0.0, f64::max);
+    eprintln!(
+        "{} ticks, mean gap {:.4} ms (expected {:.4}), worst off by {:.3} ms, sent at most {:.3} ms late",
+        ticks.len(),
+        mean * 1e3,
+        TICK_S * 1e3,
+        worst * 1e3,
+        clock.take_worst_lateness_s() * 1e3
+    );
+    assert!((ticks.len() as f64 - 3.0 / TICK_S).abs() < 4.0, "{} ticks in 3 s", ticks.len());
+    assert!((mean / TICK_S - 1.0).abs() < 0.002, "mean gap {mean}");
+    assert!(worst < 0.004, "a gap {worst} s off");
+    // Every 24th tick is on a beat: all are within 3 ms of a 24th.
+    for tick in &ticks {
+        let beats = (*tick as f64 - player.started_ns as f64) / 1e9 * BEATS_PER_SECOND * 24.0;
+        let off_s = (beats - beats.round()) * TICK_S;
+        assert!(off_s.abs() < 0.003, "a tick {off_s} s off the beat's 24ths");
+    }
+
+    // Start on the ONE.
+    clock.start_on_one();
+    wait_until("Start to be sent", || !times_of(&received, 0xFA).is_empty());
+    assert_eq!(clock.status().transport, Transport::Running);
+    std::thread::sleep(Duration::from_millis(100));
+    let start = times_of(&received, 0xFA)[0];
+    let first_tick = *times_of(&received, 0xF8).iter().find(|t| **t > start).unwrap();
+    let off = player.off_the_one_s(first_tick);
+    eprintln!("first tick after Start {:.3} ms from the ONE, Start {:.3} ms before it", off * 1e3, (first_tick - start) as f64 / 1e6);
+    assert!(off.abs() < 0.003, "the first tick after Start is {off} s from the ONE");
+    assert!(((first_tick - start) as f64 / 1e9 - TICK_S).abs() < 0.004, "Start goes a tick ahead");
+
+    // Stop.
+    clock.stop();
+    wait_until("Stop to be sent", || !times_of(&received, 0xFC).is_empty());
+    assert_eq!(clock.status().transport, Transport::Stopped);
+
+    // Started again and then the app closes: the sampler is not left running.
+    clock.start_on_one();
+    wait_until("Start to be sent again", || times_of(&received, 0xFA).len() == 2);
+    drop(clock);
+    assert_eq!(times_of(&received, 0xFC).len(), 2, "Stop on the way out");
+    drop(port);
+}
+
+#[test]
+fn outputs_are_opened_when_they_turn_up_and_closed_when_they_go() {
+    let _turn = my_turn();
+    let name = format!("Test sampler late {}", std::process::id());
+    let player = Player::start();
+    let mut clock = ClockOut::start(player.ctl.shared().clone());
+    clock.set_master(MasterChoice::Deck(DeckId::A));
+
+    // Chosen, but not there: nothing is wrong, nothing is open.
+    clock.set_ports(vec![name.clone()]);
+    clock.refresh_ports();
+    assert!(clock.open_ports().is_empty());
+    assert!(clock.error.is_none());
+
+    // It turns up: opened at the next look, and ticks arrive.
+    let Some((port, received)) = sampler(&name) else {
+        return;
+    };
+    wait_until("the output to be opened", || {
+        clock.refresh_ports();
+        clock.open_ports() == [name.clone()]
+    });
+    wait_until("ticks to arrive", || times_of(&received, 0xF8).len() > 10);
+
+    // It goes: closed, without a fuss.
+    drop(port);
+    wait_until("the output to be closed", || {
+        clock.refresh_ports();
+        clock.open_ports().is_empty()
+    });
+    assert!(clock.error.is_none(), "{:?}", clock.error);
+    assert_eq!(clock.wanted_ports(), [name.clone()], "still chosen, for when it comes back");
+
+    // No longer chosen while open: closed too.
+    let Some((_port, received)) = sampler(&name) else {
+        return;
+    };
+    wait_until("the output to be opened again", || {
+        clock.refresh_ports();
+        clock.open_ports() == [name.clone()]
+    });
+    clock.set_ports(Vec::new());
+    assert!(clock.refresh_ports());
+    assert!(clock.open_ports().is_empty());
+    std::thread::sleep(Duration::from_millis(50));
+    let so_far = received.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(received.lock().unwrap().len(), so_far, "nothing more arrives");
+}

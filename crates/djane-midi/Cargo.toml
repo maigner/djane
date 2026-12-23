@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 djane-engine = { version = "0.1.0", path = "../djane-engine" }
+libc = "0.2.192"
 midir = "0.11.2"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"

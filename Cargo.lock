@@ -1195,6 +1195,7 @@ dependencies = [
  "djane-audio",
  "djane-engine",
  "djane-library",
+ "djane-midi",
  "midir",
 ]
 
@@ -1226,6 +1227,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "djane-engine",
+ "libc",
  "midir",
  "serde",
  "toml",

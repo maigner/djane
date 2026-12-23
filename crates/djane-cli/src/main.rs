@@ -2,6 +2,7 @@
 
 mod analyze;
 mod audio;
+mod clock_test;
 mod midi;
 mod mix;
 mod sources;
@@ -41,6 +42,9 @@ enum Command {
     Mix(mix::MixArgs),
     /// Print incoming MIDI messages
     MidiMonitor(MidiMonitorArgs),
+    /// Measure how evenly the MIDI clock arrives, through a cable from a
+    /// MIDI output back to an input
+    ClockTest(clock_test::ClockTestArgs),
 }
 
 #[derive(Args)]
@@ -190,6 +194,7 @@ fn main() -> Result<()> {
         Command::Play(args) => play(args),
         Command::Analyze(args) => analyze::run(args),
         Command::Mix(args) => mix::run(args),
+        Command::ClockTest(args) => clock_test::run(args),
         Command::MidiMonitor(args) => {
             midi::monitor(args.port.as_deref(), args.secs, args.realtime)
         }
