@@ -987,10 +987,14 @@ Built and checked on this Mac, without MIDI hardware:
       the mapping window opens clear of the pad buttons.
 - [x] 230 tests pass in the workspace; clippy is clean.
 
-Not checked: the mapped knobs and buttons other than the pad, the crossfader
-and "Pad mode: next", through the app. The router's tests cover what they
-report; what the window then does with it (`midi_control` and `midi_press` in
-`app.rs`) has no test and was not tried.
+- [x] Ten mapped controls tried through the app the same way, all with the
+      expected result on screen: play, pitch (hard right gives +8.00 %), level
+      and EQ low on deck A; CUE, KEY, kill high and EQ mid (middle step stays
+      flat) on deck B; cue mix; headroom (middle gives −6.0 dB).
+
+Not tried through the app: SYNC, Hold and "load next" from a controller. What
+the window does with a mapped control (`midi_control` and `midi_press` in
+`app.rs`) has no automated test; the pictures above are its only check.
 
 Open, needs the KP3 (KP3 MIDI OUT into the M4's MIDI IN):
 
