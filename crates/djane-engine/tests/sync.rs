@@ -376,3 +376,22 @@ fn the_engine_reports_its_decks_beats() {
     engine.process(&mut out[..64], 2);
     assert!(!ctl.shared().beats().read().decks[1].steady);
 }
+
+#[test]
+fn a_grid_with_an_absurd_tempo_is_left_alone_and_does_not_hold_up_the_audio() {
+    // A beat every 10^200 seconds, as a damaged file might claim. Matching
+    // it by octaves would take hundreds of steps on the audio thread, and
+    // for ever with a beat that never ends (which a grid does not accept).
+    let mut rig = Rig::new();
+    rig.load(A, Some(grid(120.0, 0.0, 4, 0)));
+    let absurd = GridSegment { start_s: 0.0, period_s: 1e200, beats: 10 };
+    rig.load(B, Some(Arc::new(BeatGrid::new(vec![absurd], 4, 0).unwrap())));
+    rig.play(A);
+    rig.play(B);
+    rig.render(0.5);
+    rig.send(Command::Sync { deck: B });
+    rig.send(Command::SetSyncHold { deck: B, on: true });
+    rig.render(0.5);
+    assert_eq!(rig.speed(B), 1.0);
+    assert!(rig.master.iter().all(|v| v.is_finite()));
+}

@@ -29,10 +29,17 @@ pub struct BeatGrid {
 }
 
 impl BeatGrid {
-    /// `None` if there is not a single beat.
+    /// `None` if there is not a single beat. Segments that make no sense
+    /// (no beats, or a beat length or start that is not a positive, finite
+    /// number: a tempo of 0 in a damaged file, say) are left out, so that
+    /// everything worked out from a grid is a finite number.
     pub fn new(segments: Vec<GridSegment>, beats_per_bar: u32, one_beat: i64) -> Option<BeatGrid> {
-        let segments: Vec<GridSegment> =
-            segments.into_iter().filter(|s| s.beats > 0 && s.period_s > 0.0).collect();
+        let segments: Vec<GridSegment> = segments
+            .into_iter()
+            .filter(|s| {
+                s.beats > 0 && s.period_s.is_finite() && s.period_s > 0.0 && s.start_s.is_finite()
+            })
+            .collect();
         (!segments.is_empty()).then_some(BeatGrid {
             segments,
             beats_per_bar: beats_per_bar.max(1),
@@ -142,6 +149,13 @@ mod tests {
         let empty = GridSegment { start_s: 0.0, period_s: 0.5, beats: 0 };
         assert!(BeatGrid::new(vec![empty], 4, 0).is_none());
         let bad = GridSegment { start_s: 0.0, period_s: 0.0, beats: 9 };
+        assert!(BeatGrid::new(vec![bad], 4, 0).is_none());
+        // A tempo of 0 BPM gives a beat that never ends.
+        for period_s in [f64::INFINITY, f64::NAN, -0.5] {
+            let bad = GridSegment { start_s: 0.0, period_s, beats: 9 };
+            assert!(BeatGrid::new(vec![bad], 4, 0).is_none(), "{period_s}");
+        }
+        let bad = GridSegment { start_s: f64::NAN, period_s: 0.5, beats: 9 };
         assert!(BeatGrid::new(vec![bad], 4, 0).is_none());
     }
 }

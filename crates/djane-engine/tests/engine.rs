@@ -449,3 +449,111 @@ fn commands_take_effect_without_audio_running() {
     ctl.free_retired_tracks();
     assert_eq!(Arc::strong_count(&first), 1);
 }
+
+/// Whether every one of these frames holds a value of the ramp track as it
+/// is stored: nothing worked out between two samples.
+fn straight_off_the_ramp(frames: &[[f32; 4]]) -> bool {
+    frames.iter().all(|f| (f[0] * RAMP_SCALE).fract() == 0.0 && f[0] != 0.0)
+}
+
+#[test]
+fn a_seek_to_between_two_samples_still_plays_the_samples_as_they_are() {
+    let mut rig = Rig::new();
+    rig.send(Command::SetCrossfader(0.0));
+    rig.load_and_play(DeckId::A, ramp(400_000, RATE));
+    rig.render(SETTLE);
+    // Half-way between frames 100 000 and 100 001: played from there, each
+    // sample would be the mean of two, and a track would lose its treble.
+    rig.send(Command::Seek { deck: DeckId::A, seconds: 100_000.5 / RATE as f64 });
+    let out = rig.render(SETTLE);
+    assert!(straight_off_the_ramp(&out[SETTLE - 100..]));
+}
+
+#[test]
+fn a_deck_left_between_two_samples_by_a_hand_or_a_nudge_settles_onto_them() {
+    for by_hand in [true, false] {
+        let mut rig = Rig::new();
+        rig.send(Command::SetCrossfader(0.0));
+        rig.load_and_play(DeckId::A, ramp(400_000, RATE));
+        rig.render(SETTLE);
+        if by_hand {
+            rig.send(Command::ScratchStart { deck: DeckId::A, at_s: 0.0, delay_s: 0.03 });
+            rig.send(Command::ScratchMove { deck: DeckId::A, at_s: 0.1, position_s: 2.000_013 });
+            rig.render(RATE as usize / 4);
+            rig.send(Command::ScratchEnd { deck: DeckId::A });
+        } else {
+            rig.send(Command::Nudge { deck: DeckId::A, seconds: 0.010_003_7 });
+        }
+        // Back at its own speed within a quarter of a second, and on the
+        // samples 23 ms after that at most.
+        let out = rig.render(RATE as usize / 2);
+        assert!(straight_off_the_ramp(&out[out.len() - 100..]), "by hand: {by_hand}");
+        assert!(rig.ctl.shared().deck(DeckId::A).is_playing());
+    }
+}
+
+#[test]
+fn tracks_changed_on_two_players_in_one_buffer_are_both_handed_back() {
+    let mut rig = Rig::new();
+    let (first, second) = (constant(0.1, 1000), constant(0.2, 1000));
+    rig.send(Command::Load { deck: DeckId::A, track: first.clone() });
+    rig.send(Command::Load { deck: DeckId::B, track: second.clone() });
+    rig.render(256);
+    rig.send(Command::Load { deck: DeckId::A, track: constant(0.3, 1000) });
+    rig.send(Command::Load { deck: DeckId::B, track: constant(0.4, 1000) });
+    rig.send(Command::Audition { track: constant(0.5, 1000), start_s: 0.0 });
+    rig.render(256);
+    // Neither was let go of by the engine itself, which would free its
+    // memory on the audio thread: both wait to be collected.
+    assert_eq!((Arc::strong_count(&first), Arc::strong_count(&second)), (2, 2));
+    rig.ctl.free_retired_tracks();
+    assert_eq!((Arc::strong_count(&first), Arc::strong_count(&second)), (1, 1));
+}
+
+#[test]
+fn values_that_are_not_numbers_do_no_lasting_harm() {
+    let nan = f32::NAN;
+    let deck = DeckId::A;
+    let mut rig = Rig::new();
+    rig.send(Command::SetCrossfader(0.0));
+    // A track with samples that are not numbers, played with the EQ at work.
+    let mut faulty = vec![0.25f32; 20_000];
+    faulty[5000] = nan;
+    faulty[5001] = f32::INFINITY;
+    rig.send(Command::SetEq { deck, band: Band::Low, gain: 0.5 });
+    rig.load_and_play(deck, Arc::new(Track { sample_rate: RATE, samples: faulty }));
+    let mut out = rig.render(SETTLE);
+
+    rig.load_and_play(deck, sine(200.0, 0.5, 500_000));
+    out.extend(rig.render(SETTLE));
+    for command in [
+        Command::Seek { deck, seconds: f64::NAN },
+        Command::SetSpeed { deck, speed: f64::NAN },
+        Command::SetLevel { deck, gain: nan },
+        Command::SetEq { deck, band: Band::Mid, gain: nan },
+        Command::SetCrossfader(nan),
+        Command::SetCueMix(nan),
+        Command::SetHeadroom(nan),
+        Command::Nudge { deck, seconds: f64::NAN },
+        Command::ScratchStart { deck, at_s: 0.0, delay_s: f64::NAN },
+        Command::ScratchMove { deck, at_s: 0.01, position_s: f64::NAN },
+        Command::ScratchMove { deck, at_s: f64::NAN, position_s: 1.0 },
+        Command::ScratchEnd { deck },
+        Command::ScratchStart { deck, at_s: f64::NAN, delay_s: 0.03 },
+        Command::ScratchEnd { deck },
+        Command::SeekAudition { seconds: f64::NAN },
+    ] {
+        rig.send(command);
+        out.extend(rig.render(2000));
+    }
+    assert!(out.iter().flatten().all(|v| v.is_finite()));
+
+    // And the deck still plays: at its speed, from where it was.
+    let state = rig.ctl.shared().deck(deck);
+    assert!(state.is_playing());
+    assert_eq!(state.speed(), 1.0);
+    assert!(state.position_s() > 0.3, "{}", state.position_s());
+    let tail = rig.render(SETTLE);
+    let loudest = tail.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+    assert!(loudest > 0.2 && loudest <= 1.0, "{loudest}");
+}

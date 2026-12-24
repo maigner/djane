@@ -101,6 +101,14 @@ impl Crossover {
         }
     }
 
+    /// Forget what has passed through; the filters themselves stay as set.
+    fn reset(&mut self) {
+        let all = self.low_lp.iter_mut().chain(&mut self.low_hp).chain(&mut self.high_lp).chain(&mut self.high_hp);
+        for f in all.chain([&mut self.low_align]) {
+            (f.z1, f.z2) = (0.0, 0.0);
+        }
+    }
+
     /// Split one sample into (low, mid, high).
     #[inline]
     fn split(&mut self, x: f64) -> (f64, f64, f64) {
@@ -152,6 +160,9 @@ impl Eq3 {
     /// Process one stereo frame.
     #[inline]
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        // A sample that is not a number would stay in the filters for
+        // good and take every later sample with it: it is not let in.
+        let input = input.map(|v| if v.is_finite() { v } else { 0.0 });
         let low = self.gains[0].next() as f64;
         let mid = self.gains[1].next() as f64;
         let high = self.gains[2].next() as f64;
@@ -162,6 +173,12 @@ impl Eq3 {
         for (ch, out) in filtered.iter_mut().enumerate() {
             let (l, m, h) = self.channels[ch].split(input[ch] as f64);
             *out = (l * low + m * mid + h * high) as f32;
+            if !out.is_finite() {
+                // The filters have run away (it takes a faulty sample rate
+                // or the like): start them afresh.
+                self.channels[ch].reset();
+                *out = 0.0;
+            }
         }
 
         let flat = self.gains.iter().all(|g| g.is_settled() && g.target() == 1.0);

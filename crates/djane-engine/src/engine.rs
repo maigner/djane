@@ -23,6 +23,9 @@ const METER_FALL_S: f64 = 0.3;
 /// at about half or double the other's tempo is matched at that ratio.
 const SYNC_SPEED_RANGE: (f64, f64) =
     (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::SQRT_2);
+/// The most octaves sync moves a tempo by to bring it into that range;
+/// tempi further apart than this are not matched.
+const MAX_SYNC_OCTAVES: u32 = 8;
 /// A held deck that is further than this from where it belongs, in beats,
 /// is jumped into step; closer, it is eased in.
 const HOLD_JUMP_BEATS: f64 = 0.05;
@@ -361,9 +364,14 @@ impl Engine {
 
             let now_s = self.clock as f64 / self.sample_rate as f64;
             self.clock += 1;
+            // Each player's leavings are handed on before the next one
+            // renders: there is room for one track and one grid, and two
+            // players may change track in the same frame.
             let mut retired = Retired::default();
             let a = self.decks[0].render(&mut retired, now_s);
+            self.retire(std::mem::take(&mut retired));
             let b = self.decks[1].render(&mut retired, now_s);
+            self.retire(std::mem::take(&mut retired));
             let preview = self.audition.render(&mut retired, now_s);
             self.retire(retired);
 
@@ -404,6 +412,9 @@ impl Engine {
                 Routing::TwoChannels => (own[0], own[1]),
                 Routing::Stereo => (master, [0.0; 2]),
             };
+            // Whatever went wrong further up, nothing but numbers goes out.
+            let sound = |pair: [f32; 2]| pair.map(|v| if v.is_finite() { v } else { 0.0 });
+            let (first, second) = (sound(first), sound(second));
             frame.fill(0.0);
             match channels {
                 1 => frame[0] = (first[0] + first[1]) * 0.5,
@@ -490,16 +501,18 @@ impl Engine {
                         self.sync(deck.index());
                     }
                 }
-                Command::SetLevel { deck, gain } => {
+                // A value that is not a number is not acted on, here and
+                // below: it would stay in the signal path for good.
+                Command::SetLevel { deck, gain } if gain.is_finite() => {
                     self.decks[deck.index()].level.set(gain.clamp(0.0, 1.0))
                 }
-                Command::SetEq { deck, band, gain } => {
+                Command::SetEq { deck, band, gain } if gain.is_finite() => {
                     self.decks[deck.index()].eq.set_gain(band, gain)
                 }
                 Command::SetCue { deck, on } => {
                     self.decks[deck.index()].cue.set(if on { 1.0 } else { 0.0 })
                 }
-                Command::SetCrossfader(position) => {
+                Command::SetCrossfader(position) if position.is_finite() => {
                     self.crossfader = position.clamp(0.0, 1.0);
                     self.update_fader();
                 }
@@ -507,11 +520,19 @@ impl Engine {
                     self.curve = curve;
                     self.update_fader();
                 }
-                Command::SetCueMix(mix) => self.cue_mix.set(mix.clamp(0.0, 1.0)),
-                Command::SetHeadroom(gain) => self.headroom.set(gain.clamp(0.0, 1.0)),
+                Command::SetCueMix(mix) if mix.is_finite() => self.cue_mix.set(mix.clamp(0.0, 1.0)),
+                Command::SetHeadroom(gain) if gain.is_finite() => {
+                    self.headroom.set(gain.clamp(0.0, 1.0))
+                }
+                Command::SetLevel { .. }
+                | Command::SetEq { .. }
+                | Command::SetCrossfader(_)
+                | Command::SetCueMix(_)
+                | Command::SetHeadroom(_) => {}
                 Command::SetRouting(routing) => self.routing = routing,
                 Command::Audition { track, start_s } => {
                     let mut retired = Retired::default();
+                    let start_s = if start_s.is_finite() { start_s } else { 0.0 };
                     self.audition.load_at(track, start_s, &mut retired);
                     self.retire(retired);
                     self.audition.set_playing(true);
@@ -584,11 +605,22 @@ impl Engine {
             return false;
         }
         let mut speed = own_grid.period_at(this.position_s()) / heard;
-        while speed > SYNC_SPEED_RANGE.1 {
-            speed /= 2.0;
+        if !speed.is_finite() || speed <= 0.0 {
+            return false;
         }
-        while speed < SYNC_SPEED_RANGE.0 {
+        // By octaves into the range. The count is limited so that the audio
+        // thread comes out of here whatever the numbers are.
+        let mut octaves = 0;
+        while speed > SYNC_SPEED_RANGE.1 && octaves < MAX_SYNC_OCTAVES {
+            speed /= 2.0;
+            octaves += 1;
+        }
+        while speed < SYNC_SPEED_RANGE.0 && octaves < MAX_SYNC_OCTAVES {
             speed *= 2.0;
+            octaves += 1;
+        }
+        if !(SYNC_SPEED_RANGE.0..=SYNC_SPEED_RANGE.1).contains(&speed) {
+            return false;
         }
         self.decks[d].set_speed(speed);
         true

@@ -43,6 +43,24 @@ const NUDGE_S: f64 = 0.03;
 /// these multiples of its speed. With the pitch control anywhere within
 /// ±16 % that stays inside what key-lock can follow.
 const NUDGE_SPEEDS: (f64, f64) = (0.65, 1.7);
+/// A deck that plays at exactly the track's own rate but with its playhead
+/// between two samples (after a scratch or a nudge) is eased onto whole
+/// samples, this fraction of a frame per frame: half a frame takes 23 ms
+/// and shifts the pitch by less than a cent meanwhile.
+const SETTLE_STEP: f64 = 1.0 / 2048.0;
+
+/// The place in a track to jump to, within the track: a whole frame if
+/// the deck plays the track at its own rate (`plain`).
+///
+/// Between two samples every sample played has to be worked out from its
+/// neighbours, which costs treble (3.5 dB at 15 kHz half-way between two)
+/// for as long as the deck stays there; on a sample the track is played as
+/// it is. At any other speed the playhead is between samples most of the
+/// time anyway, and the place is taken as given, to the last digit.
+fn landing(frame: f64, track: &Track, plain: bool) -> f64 {
+    let frame = if plain { frame.round() } else { frame };
+    frame.clamp(0.0, track.frames() as f64)
+}
 
 /// What moves the record.
 ///
@@ -281,7 +299,8 @@ impl Deck {
                 }
                 Some(track) if !self.playing && !self.is_hand_driven() => {
                     // A stopped deck is simply moved.
-                    self.pos = (self.pos + self.nudge_owed).clamp(0.0, track.frames() as f64);
+                    let plain = self.speed == 1.0 && track.sample_rate == self.sample_rate;
+                    self.pos = landing(self.pos + self.nudge_owed, track, plain);
                     self.nudge_owed = 0.0;
                     if let Some(lock) = &mut self.keylock {
                         lock.invalidate();
@@ -371,9 +390,10 @@ impl Deck {
     /// in step with the other one and should be so again afterwards. A deck
     /// that is not playing always stays where the hand leaves it.
     pub fn grab(&mut self, at_s: f64, now_s: f64, delay_s: f64, return_after: bool) {
-        if self.track.is_none() || self.load_pending() {
+        if self.track.is_none() || self.load_pending() || !at_s.is_finite() {
             return;
         }
+        let delay_s = if delay_s.is_finite() { delay_s } else { 0.0 };
         self.cancel_align();
         if matches!(self.pending, Some(Pending::Seek(_) | Pending::Return)) {
             self.pending = None;
@@ -390,6 +410,11 @@ impl Deck {
 
     /// The hand reports where it wants the playhead.
     pub fn hand_to(&mut self, at_s: f64, position_s: f64) {
+        // A report that is not a number (a controller setting gone wrong)
+        // is left out: the record stays where the last good one put it.
+        if !at_s.is_finite() || !position_s.is_finite() {
+            return;
+        }
         if let Drive::Hand(hand) = &mut self.drive {
             hand.move_to(at_s, position_s);
         }
@@ -428,8 +453,8 @@ impl Deck {
     /// Carry on from `seconds` into the track, after [`Deck::request_align`].
     pub fn align_to(&mut self, seconds: f64) {
         if let Some(track) = &self.track {
-            let frame = seconds * track.sample_rate as f64;
-            self.pos = frame.clamp(0.0, track.frames() as f64);
+            let plain = self.speed == 1.0 && track.sample_rate == self.sample_rate;
+            self.pos = landing(seconds * track.sample_rate as f64, track, plain);
         }
         self.drop_stretched();
         self.cancel_align();
@@ -457,14 +482,16 @@ impl Deck {
 
     pub fn seek(&mut self, seconds: f64) {
         // A seek aimed at a track that is about to be replaced is dropped,
-        // and so is one while a hand holds the record.
-        if !self.load_pending() && !matches!(self.drive, Drive::Hand(_)) {
+        // and so is one while a hand holds the record, or to nowhere.
+        if !self.load_pending() && !matches!(self.drive, Drive::Hand(_)) && seconds.is_finite() {
             self.pending = Some(Pending::Seek(seconds));
         }
     }
 
     pub fn set_speed(&mut self, speed: f64) {
-        self.speed = speed.clamp(0.0, 4.0);
+        if speed.is_finite() {
+            self.speed = speed.clamp(0.0, 4.0);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -532,7 +559,18 @@ impl Deck {
         }
         match &mut self.drive {
             Drive::Motor => {
-                self.pos = (self.pos + motor + self.nudge_step).max(0.0);
+                let off = self.pos - self.pos.round();
+                if motor == 1.0 && self.nudge_step == 0.0 && off != 0.0 {
+                    // At the track's own rate, but between two samples:
+                    // ease onto them (see `SETTLE_STEP`).
+                    self.pos = if off.abs() <= SETTLE_STEP {
+                        self.pos.round() + 1.0
+                    } else {
+                        self.pos + 1.0 - SETTLE_STEP.copysign(off)
+                    };
+                } else {
+                    self.pos = (self.pos + motor + self.nudge_step).max(0.0);
+                }
                 if self.pos >= end {
                     self.pos = end;
                     self.playing = false;
@@ -580,13 +618,13 @@ impl Deck {
         match self.pending.take() {
             Some(Pending::Seek(seconds)) => {
                 if let Some(track) = &self.track {
-                    let frame = seconds * track.sample_rate as f64;
-                    self.pos = frame.clamp(0.0, track.frames() as f64);
+                    let plain = self.speed == 1.0 && track.sample_rate == self.sample_rate;
+                    self.pos = landing(seconds * track.sample_rate as f64, track, plain);
                 }
             }
             Some(Pending::Load(track, start_s)) => {
-                let start = start_s * track.sample_rate as f64;
-                self.pos = start.clamp(0.0, track.frames() as f64);
+                let plain = self.speed == 1.0 && track.sample_rate == self.sample_rate;
+                self.pos = landing(start_s * track.sample_rate as f64, &track, plain);
                 retired.track = self.track.replace(track);
                 // The grid goes with its track.
                 retired.grid = std::mem::replace(&mut self.grid, self.grid_for_load.take());
@@ -598,7 +636,8 @@ impl Deck {
             Some(Pending::Return) => {
                 if let (Some(untouched), Some(track)) = (self.untouched.take(), &self.track) {
                     let end = track.frames() as f64;
-                    self.pos = untouched.clamp(0.0, end);
+                    let plain = self.speed == 1.0 && track.sample_rate == self.sample_rate;
+                    self.pos = landing(untouched, track, plain);
                     // The track has run out in the meantime.
                     if self.pos >= end {
                         self.playing = false;
