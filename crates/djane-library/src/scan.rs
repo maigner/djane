@@ -68,13 +68,22 @@ pub struct ScanProgress {
 /// Scan `root`. Files that `known` already describes, with unchanged size
 /// and modification time, are taken from there; the rest have their tags
 /// read, several files at a time.
-pub fn scan(root: &Path, known: &[TrackMeta], progress: &ScanProgress) -> Vec<TrackMeta> {
+///
+/// It is an error if `root` itself cannot be read (the disk is not
+/// plugged in, the folder has gone): that is not the same as a folder
+/// without music, and must not be taken for one.
+pub fn scan(
+    root: &Path,
+    known: &[TrackMeta],
+    progress: &ScanProgress,
+) -> std::io::Result<Vec<TrackMeta>> {
+    std::fs::read_dir(root)?;
     let files = find_audio_files(root);
     progress.total.store(files.len(), Ordering::Relaxed);
     progress.done.store(0, Ordering::Relaxed);
 
     let known: HashMap<&Path, &TrackMeta> = known.iter().map(|m| (m.path.as_path(), m)).collect();
-    files
+    let tracks = files
         .par_iter()
         .map(|path| {
             let unchanged = known.get(path.as_path()).filter(|old| {
@@ -87,7 +96,8 @@ pub fn scan(root: &Path, known: &[TrackMeta], progress: &ScanProgress) -> Vec<Tr
             progress.done.fetch_add(1, Ordering::Relaxed);
             meta
         })
-        .collect()
+        .collect();
+    Ok(tracks)
 }
 
 /// The index file: what the last scan found, and under which folder.

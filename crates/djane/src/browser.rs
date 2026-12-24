@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use djane_analysis::key::Key as MusicalKey;
@@ -120,12 +120,23 @@ pub struct PlaylistUi {
     pub auto_load: bool,
     file: PathBuf,
     error: Option<String>,
+    /// The playlist's file is there but could not be read: it is set
+    /// aside before anything is written in its place.
+    unreadable: bool,
 }
 
 struct ScanJob {
     root: PathBuf,
     progress: Arc<ScanProgress>,
-    result: Receiver<Vec<TrackMeta>>,
+    result: Receiver<ScanOutcome>,
+}
+
+/// What a scan hands back: the library, made ready on the scan's own
+/// thread, or why the music folder could not be read.
+struct ScanOutcome {
+    library: Result<Library, String>,
+    /// Why the index of what was found could not be kept, if it could not.
+    index_error: Option<String>,
 }
 
 pub struct Browser {
@@ -136,6 +147,9 @@ pub struct Browser {
     folder_for_this_run: Option<PathBuf>,
     /// A problem with settings or the library to show to the user.
     notice: Option<String>,
+    /// The settings file is there but could not be understood: it is set
+    /// aside before the settings are written in its place.
+    settings_unreadable: bool,
     library: Library,
     scan: Option<ScanJob>,
     query: String,
@@ -169,10 +183,20 @@ impl Browser {
     /// `music_folder` overrides the folder from the settings for this run.
     pub fn new(paths: Paths, music_folder: Option<PathBuf>, ctx: &egui::Context) -> Browser {
         let mut notice = None;
-        let settings = match Settings::load(&paths.settings_file()) {
-            Ok(settings) => settings.within_limits(),
+        let mut settings_unreadable = false;
+        let settings = match Settings::load_with_problems(&paths.settings_file()) {
+            Ok((settings, problems)) => {
+                if !problems.is_empty() {
+                    notice = Some(format!(
+                        "settings.toml: not understood, the usual value is used: {}",
+                        problems.join("; ")
+                    ));
+                }
+                settings.within_limits()
+            }
             Err(e) => {
-                notice = Some(format!("{e:#}"));
+                notice = Some(format!("{e:#}; the usual settings are used"));
+                settings_unreadable = true;
                 Settings::default()
             }
         };
@@ -184,7 +208,9 @@ impl Browser {
                 Err(_) if !file.exists() => (Vec::new(), None),
                 Err(e) => (Vec::new(), Some(format!("{e:#}"))),
             };
-            PlaylistUi { deck, list: Playlist::from_entries(entries), auto_load: false, file, error }
+            let unreadable = error.is_some();
+            let list = Playlist::from_entries(entries);
+            PlaylistUi { deck, list, auto_load: false, file, error, unreadable }
         });
 
         let mut browser = Browser {
@@ -192,6 +218,7 @@ impl Browser {
             settings,
             folder_for_this_run: music_folder,
             notice,
+            settings_unreadable,
             library: Library::default(),
             scan: None,
             query: String::new(),
@@ -267,9 +294,20 @@ impl Browser {
         let known: Vec<TrackMeta> =
             if self.library.root() == root { self.library.tracks().to_vec() } else { Vec::new() };
         let (thread_root, thread_progress, ctx) = (root.clone(), progress.clone(), ctx.clone());
+        let index_file = self.paths.library_index();
         std::thread::spawn(move || {
-            let tracks = scan(&thread_root, &known, &thread_progress);
-            let _ = tx.send(tracks);
+            // Everything that takes time with a large library is done
+            // here, not in a frame of the window: reading the folder,
+            // writing the index, and making the library ready to search.
+            let outcome = match scan(&thread_root, &known, &thread_progress) {
+                Ok(tracks) => {
+                    let index = Index { root: thread_root, tracks };
+                    let index_error = index.save(&index_file).err().map(|e| format!("{e:#}"));
+                    ScanOutcome { library: Ok(Library::new(index.root, index.tracks)), index_error }
+                }
+                Err(e) => ScanOutcome { library: Err(e.to_string()), index_error: None },
+            };
+            let _ = tx.send(outcome);
             ctx.request_repaint();
         });
         self.scan = Some(ScanJob { root, progress, result: rx });
@@ -292,16 +330,33 @@ impl Browser {
         let Some(job) = &self.scan else {
             return;
         };
-        let Ok(tracks) = job.result.try_recv() else {
-            return;
+        let outcome = match job.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                // The scan ended without a result: it has failed in a way
+                // it should not. Say so, and stop showing it as running.
+                self.scan = None;
+                self.notice = Some("Reading the music folder failed; press Rescan to try again".into());
+                return;
+            }
         };
         let root = job.root.clone();
         self.scan = None;
-        let index = Index { root: root.clone(), tracks };
-        if let Err(e) = index.save(&self.paths.library_index()) {
-            self.notice = Some(format!("{e:#}"));
+        match outcome.library {
+            Ok(library) => {
+                if let Some(error) = outcome.index_error {
+                    self.notice = Some(error);
+                }
+                self.set_library(library);
+            }
+            // The disk is not plugged in, perhaps. What is known about
+            // its tracks from last time stays, on screen and on disk.
+            Err(error) => {
+                self.notice =
+                    Some(format!("Cannot read the music folder {}: {error}", root.display()));
+            }
         }
-        self.set_library(Library::new(root, index.tracks));
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -352,8 +407,18 @@ impl Browser {
         change(&mut self.settings);
         let changed = self.settings != before;
         if changed {
-            match self.settings.save(&self.paths.settings_file()) {
-                Ok(()) => self.notice = None,
+            let file = self.paths.settings_file();
+            // A file that could not be understood is not simply written
+            // over: what was in it is kept next to it.
+            let aside = std::mem::take(&mut self.settings_unreadable)
+                .then(|| djane_files::set_aside(&file))
+                .flatten();
+            match self.settings.save(&file) {
+                Ok(()) => {
+                    self.notice = aside.map(|aside| {
+                        format!("The settings file that could not be read is kept as {}", aside.display())
+                    })
+                }
                 Err(e) => self.notice = Some(format!("{e:#}")),
             }
         }
@@ -404,6 +469,11 @@ impl Browser {
 
     fn save_playlist(&mut self, index: usize) {
         let file = self.playlists[index].file.clone();
+        // A playlist file that could not be read is kept next to the new
+        // one, not written over.
+        if std::mem::take(&mut self.playlists[index].unreadable) {
+            djane_files::set_aside(&file);
+        }
         self.playlists[index].error = self.write_playlist(index, &file).err();
     }
 

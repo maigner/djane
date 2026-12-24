@@ -48,9 +48,20 @@ fn a_missing_folder_is_simply_empty() {
 }
 
 #[test]
+fn a_scan_of_a_folder_that_is_not_there_says_so() {
+    // The disk is not plugged in: that is not a library without tracks,
+    // and what was known about its tracks must not be thrown away for it.
+    let gone = scan(Path::new("/no/such/folder"), &[], &ScanProgress::default());
+    assert!(gone.is_err());
+    // A folder with no music in it is fine, and empty.
+    let empty = scratch("no-music");
+    assert!(scan(&empty, &[], &ScanProgress::default()).unwrap().is_empty());
+}
+
+#[test]
 fn scan_reads_tags_and_lengths() {
     let progress = ScanProgress::default();
-    let tracks = scan(&music(), &[], &progress);
+    let tracks = scan(&music(), &[], &progress).unwrap();
     assert_eq!(progress.total.load(Ordering::Relaxed), 3);
     assert_eq!(progress.done.load(Ordering::Relaxed), 3);
 
@@ -74,7 +85,7 @@ fn scan_reads_tags_and_lengths() {
 #[test]
 fn unchanged_files_come_from_the_index_and_changed_ones_are_read_again() {
     let progress = ScanProgress::default();
-    let mut known = scan(&music(), &[], &progress);
+    let mut known = scan(&music(), &[], &progress).unwrap();
 
     // Mark the index entries, and make one of them look out of date.
     for track in &mut known {
@@ -83,7 +94,7 @@ fn unchanged_files_come_from_the_index_and_changed_ones_are_read_again() {
     let stale = known.iter_mut().find(|t| t.path.ends_with("track02.mp3")).unwrap();
     stale.size += 1;
 
-    let again = scan(&music(), &known, &progress);
+    let again = scan(&music(), &known, &progress).unwrap();
     let title = |name: &str| again.iter().find(|t| t.path.ends_with(name)).unwrap().title.clone();
     assert_eq!(title("new-order-blue-monday.mp3"), "FROM INDEX");
     assert_eq!(title("untagged file.MP3"), "FROM INDEX");
@@ -94,7 +105,7 @@ fn unchanged_files_come_from_the_index_and_changed_ones_are_read_again() {
 fn the_index_survives_a_round_trip_and_tolerates_damage() {
     let dir = scratch("index");
     let file = dir.join("cache/library-index.json");
-    let tracks = scan(&music(), &[], &ScanProgress::default());
+    let tracks = scan(&music(), &[], &ScanProgress::default()).unwrap();
 
     Index { root: music(), tracks: tracks.clone() }.save(&file).unwrap();
     let loaded = Index::load(&file);
@@ -146,6 +157,27 @@ fn settings_round_trip() {
     // A broken file is reported, not replaced by defaults.
     std::fs::write(&file, "music_folder = [unterminated").unwrap();
     assert!(Settings::load(&file).is_err());
+}
+
+#[test]
+fn one_value_that_makes_no_sense_does_not_cost_the_others() {
+    let file = Paths::all_in(&scratch("settings-values")).settings_file();
+    std::fs::write(
+        &file,
+        "music_folder = \"/m\"\nbuffer_frames = -1\nkey_lock = 1\noutput_device = \"M4\"\nheadroom_db = -3\n",
+    )
+    .unwrap();
+    let (settings, problems) = Settings::load_with_problems(&file).unwrap();
+    assert_eq!(settings.music_folder, Some("/m".into()));
+    assert_eq!(settings.output_device.as_deref(), Some("M4"));
+    assert_eq!(settings.headroom_db, -3.0, "a whole number will do for a fraction");
+    assert_eq!((settings.buffer_frames, settings.key_lock), (256, true), "the defaults");
+    assert_eq!(problems, ["key_lock = 1", "buffer_frames = -1"]);
+
+    // The home folder, as one writes it by hand.
+    let home = Settings { music_folder: Some("~/Music".into()), ..Settings::default() }.within_limits();
+    let folder = home.music_folder.unwrap();
+    assert!(folder.is_absolute() && folder.ends_with("Music"), "{}", folder.display());
 }
 
 #[test]

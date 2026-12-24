@@ -51,7 +51,15 @@ pub fn read_meta(path: &Path) -> TrackMeta {
     let (size, mtime_s) = file_stamp(path).unwrap_or((0, 0));
     let mut meta = TrackMeta { path: path.to_path_buf(), size, mtime_s, ..Default::default() };
 
-    if let Ok(file) = lofty::read_from_path(path) {
+    // Without the pictures in the tags, which are large and not shown. A
+    // file that makes the tag reader give up altogether (it should not,
+    // but files are what they are) is a file without tags, too: it must
+    // not end the scan of all the others.
+    let tags = std::panic::catch_unwind(|| {
+        let options = lofty::config::ParseOptions::new().read_cover_art(false);
+        lofty::probe::Probe::open(path)?.options(options).read()
+    });
+    if let Ok(Ok(file)) = tags {
         meta.duration_s = file.properties().duration().as_secs_f32();
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
             let clean = |s: Option<std::borrow::Cow<'_, str>>| {

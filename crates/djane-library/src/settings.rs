@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 
 use crate::scan::write_atomically;
@@ -118,12 +118,53 @@ impl Settings {
     /// that cannot be understood is an error, so that it is not silently
     /// overwritten with defaults.
     pub fn load(file: &Path) -> Result<Settings> {
-        match std::fs::read_to_string(file) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("the settings file {} is not valid", file.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(e).with_context(|| format!("cannot read {}", file.display())),
+        Settings::load_with_problems(file).map(|(settings, _)| settings)
+    }
+
+    /// As [`Settings::load`], and says which values in the file it could
+    /// not use ("buffer_frames = -1"); those keep their defaults, the rest
+    /// of the file counts. Only a file that is no settings file at all
+    /// (not TOML) is an error.
+    pub fn load_with_problems(file: &Path) -> Result<(Settings, Vec<String>)> {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Settings::default(), Vec::new()));
+            }
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
+        };
+        let mut table: toml::Table = text
+            .parse()
+            .with_context(|| format!("the settings file {} is not valid", file.display()))?;
+
+        // Value by value, so that one that makes no sense (a hand-edited
+        // file) does not take the others with it.
+        let mut settings = Settings::default();
+        let mut problems = Vec::new();
+        fn take<T: serde::de::DeserializeOwned>(
+            table: &mut toml::Table,
+            key: &str,
+            into: &mut T,
+            problems: &mut Vec<String>,
+        ) {
+            if let Some(value) = table.remove(key) {
+                match value.clone().try_into() {
+                    Ok(understood) => *into = understood,
+                    Err(_) => problems.push(format!("{key} = {value}")),
+                }
+            }
         }
+        let (t, p) = (&mut table, &mut problems);
+        take(t, "music_folder", &mut settings.music_folder, p);
+        take(t, "key_lock", &mut settings.key_lock, p);
+        take(t, "key_lock_quality", &mut settings.key_lock_quality, p);
+        take(t, "output_device", &mut settings.output_device, p);
+        take(t, "routing", &mut settings.routing, p);
+        take(t, "buffer_frames", &mut settings.buffer_frames, p);
+        take(t, "headroom_db", &mut settings.headroom_db, p);
+        take(t, "cue_mix", &mut settings.cue_mix, p);
+        take(t, "crossfader_curve", &mut settings.crossfader_curve, p);
+        Ok((settings, problems))
     }
 
     pub fn save(&self, file: &Path) -> Result<()> {
@@ -134,6 +175,13 @@ impl Settings {
     /// The same settings with every value brought into its allowed range:
     /// a settings file is edited by hand, too.
     pub fn within_limits(mut self) -> Settings {
+        // "~/Music", as one writes it by hand, is the home folder's Music.
+        if let Some(folder) = &self.music_folder
+            && let Ok(below_home) = folder.strip_prefix("~")
+            && let Some(dirs) = BaseDirs::new()
+        {
+            self.music_folder = Some(dirs.home_dir().join(below_home));
+        }
         if !BUFFER_SIZES.contains(&self.buffer_frames) {
             self.buffer_frames = Settings::default().buffer_frames;
         }

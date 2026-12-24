@@ -9,23 +9,59 @@ use crate::scan::write_atomically;
 
 /// Read a playlist file. Paths that are not absolute are taken relative to
 /// the folder the playlist is in. Comment lines and blank lines are skipped.
+///
+/// The file is UTF-8 (`.m3u8`); one that is not, as plain `.m3u` files
+/// from other programs often are, is read as Latin-1.
 pub fn read(file: &Path) -> Result<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(file)
-        .with_context(|| format!("cannot read playlist {}", file.display()))?;
+    let bytes =
+        std::fs::read(file).with_context(|| format!("cannot read playlist {}", file.display()))?;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(not_utf8) => not_utf8.into_bytes().into_iter().map(char::from).collect(),
+    };
     let base = file.parent().unwrap_or(Path::new(""));
-    Ok(parse(&text, base))
+    Ok(parse(&text, base, &|path| path.is_file()))
 }
 
-fn parse(text: &str, base: &Path) -> Vec<PathBuf> {
+/// `is_file` says whether a path is a file: a line that starts with `#` is
+/// a comment, unless a file is called just that.
+fn parse(text: &str, base: &Path, is_file: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let place = |line: &str| {
+        let path = Path::new(line);
+        if path.is_absolute() { path.to_path_buf() } else { base.join(path) }
+    };
     text.trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| {
-            let path = Path::new(line);
-            if path.is_absolute() { path.to_path_buf() } else { base.join(path) }
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.starts_with('#') || (!line.starts_with("#EXT") && is_file(&place(line))))
+        .map(|line| match line.strip_prefix("file://") {
+            // As some programs write them: file:///Users/me/a%20b.mp3
+            Some(rest) => PathBuf::from(percent_decoded(rest.strip_prefix("localhost").unwrap_or(rest))),
+            None => place(line),
         })
         .collect()
+}
+
+/// `%20` and the like turned back into the characters they stand for.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A track's length and name for the playlist file, where known.
@@ -184,8 +220,43 @@ mod tests {
     fn parse_skips_comments_and_resolves_relative_paths() {
         let text = "\u{feff}#EXTM3U\r\n#EXTINF:123,New Order - Blue Monday\r\n/music/a.mp3\r\n\r\n  sub/b.mp3  \r\n# a comment\r\n";
         assert_eq!(
-            parse(text, Path::new("/lists")),
+            parse(text, Path::new("/lists"), &|_| false),
             [PathBuf::from("/music/a.mp3"), PathBuf::from("/lists/sub/b.mp3")]
+        );
+    }
+
+    #[test]
+    fn a_file_whose_name_starts_with_a_hash_is_not_a_comment() {
+        let text = "#EXTM3U\n#1 hits/a.mp3\n# really a comment\n#EXTINF:1,x\n/music/#2.mp3\n";
+        let there = |path: &Path| path == Path::new("/lists/#1 hits/a.mp3");
+        assert_eq!(
+            parse(text, Path::new("/lists"), &there),
+            [PathBuf::from("/lists/#1 hits/a.mp3"), PathBuf::from("/music/#2.mp3")]
+        );
+    }
+
+    #[test]
+    fn file_addresses_are_understood() {
+        let text = "file:///music/a%20b.mp3\nfile://localhost/music/Bj%C3%B6rk.mp3\n/music/100%.mp3\n";
+        assert_eq!(
+            parse(text, Path::new("/lists"), &|_| false),
+            [
+                PathBuf::from("/music/a b.mp3"),
+                PathBuf::from("/music/Björk.mp3"),
+                PathBuf::from("/music/100%.mp3")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_playlist_that_is_not_utf8_is_read_as_latin_1() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/tests/latin1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("old.m3u");
+        std::fs::write(&file, b"/music/Bj\xf6rk.mp3\r\nJ\xf3hann.mp3\r\n").unwrap();
+        assert_eq!(
+            read(&file).unwrap(),
+            [PathBuf::from("/music/Björk.mp3"), dir.join("Jóhann.mp3")]
         );
     }
 
@@ -206,7 +277,7 @@ mod tests {
     fn what_is_written_reads_back() {
         let entries = [PathBuf::from("/music/a.mp3"), PathBuf::from("/music/Björk – ü.mp3")];
         let text = format(&entries, |_| Some(EntryInfo { duration_s: 1.0, name: "x".into() }));
-        assert_eq!(parse(&text, Path::new("/elsewhere")), entries);
+        assert_eq!(parse(&text, Path::new("/elsewhere"), &|_| false), entries);
     }
 
     fn list(names: &str) -> Playlist {

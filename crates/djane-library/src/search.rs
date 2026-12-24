@@ -9,9 +9,26 @@ use unicode_normalization::char::is_combining_mark;
 use crate::meta::TrackMeta;
 
 /// Text reduced for comparison: lower case, accents removed. "Beyoncé" and
-/// "beyonce" become the same.
+/// "beyonce" become the same, and so do "Trentemøller" and "trentemoller".
 pub fn normalize(text: &str) -> String {
-    text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+    let mut out = String::with_capacity(text.len());
+    for c in text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase) {
+        // Letters that are not a plain letter with a mark on it, and so
+        // are not taken apart by the step above.
+        match c {
+            'ø' => out.push('o'),
+            'ł' => out.push('l'),
+            'đ' | 'ð' => out.push('d'),
+            'ħ' => out.push('h'),
+            'ı' => out.push('i'),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ß' => out.push_str("ss"),
+            'þ' => out.push_str("th"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A search as typed, taken apart: plain words, and filters on what
@@ -190,6 +207,10 @@ mod tests {
         assert_eq!(normalize("DÉJÀ VU"), "deja vu");
         assert_eq!(normalize("Björk"), "bjork");
         assert_eq!(normalize("Motörhead – Ace"), "motorhead – ace");
+        // Letters that are no plain letter with a mark on it.
+        assert_eq!(normalize("Trentemøller"), "trentemoller");
+        assert_eq!(normalize("Zbigniew Wodecki – Łódź"), "zbigniew wodecki – lodz");
+        assert_eq!(normalize("Straße / Ænima / Œuvre"), "strasse / aenima / oeuvre");
     }
 
     #[test]

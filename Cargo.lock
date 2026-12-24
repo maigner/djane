@@ -1156,6 +1156,7 @@ dependencies = [
  "djane-analysis",
  "djane-audio",
  "djane-engine",
+ "djane-files",
  "djane-library",
  "djane-midi",
  "eframe",
