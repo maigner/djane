@@ -32,8 +32,9 @@ pub struct Loaded {
 /// What a decoded track is wanted for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Purpose {
-    /// To go on a deck now.
-    Deck(DeckId),
+    /// To go on a deck now. `ticket` says which request for that deck this
+    /// is: by the time the track is decoded, another may have been made.
+    Deck { deck: DeckId, ticket: u64 },
     /// To be ready when a deck's playlist reaches it.
     Preload(DeckId),
     /// To be previewed on the headphones.
@@ -44,6 +45,34 @@ pub struct LoadResult {
     pub purpose: Purpose,
     pub path: PathBuf,
     pub result: Result<Loaded, String>,
+}
+
+/// Which request to put a track on a deck is the one that counts: the
+/// last. Tracks take seconds to decode, and one asked for earlier may come
+/// out of decoding later; it must not then replace what was asked for after
+/// it, least of all on a deck that is playing by then.
+#[derive(Default)]
+pub struct Tickets {
+    latest: [u64; 2],
+}
+
+impl Tickets {
+    /// A track is being decoded for `deck`: its ticket. Earlier tickets
+    /// for the deck no longer count.
+    pub fn issue(&mut self, deck: DeckId) -> u64 {
+        self.latest[deck.index()] += 1;
+        self.latest[deck.index()]
+    }
+
+    /// Something else has been put on `deck` (a track that was ready):
+    /// what is still being decoded for it no longer counts.
+    pub fn cancel(&mut self, deck: DeckId) {
+        self.latest[deck.index()] += 1;
+    }
+
+    pub fn is_current(&self, deck: DeckId, ticket: u64) -> bool {
+        self.latest[deck.index()] == ticket
+    }
 }
 
 /// Decode `path` now, on the calling thread. With a `store`, the track's
@@ -77,9 +106,48 @@ pub fn load_in_background(
     wake: impl FnOnce() + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let result = load(&path, store.as_ref());
+        // A file the decoder or the analysis gives up on altogether (they
+        // should not, but files are what they are) is a file that could
+        // not be loaded, and is reported as one: without a result the deck
+        // would say "Loading…" for the rest of the evening.
+        let attempt = std::panic::AssertUnwindSafe(|| load(&path, store.as_ref()));
+        let result = std::panic::catch_unwind(attempt)
+            .unwrap_or_else(|_| Err("the file could not be read".to_string()));
         // The receiver is gone only when the app is shutting down.
         let _ = results.send(LoadResult { purpose, path, result });
         wake();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_request_for_a_deck_counts() {
+        let (a, b) = (DeckId::A, DeckId::B);
+        let mut tickets = Tickets::default();
+        let first = tickets.issue(a);
+        assert!(tickets.is_current(a, first));
+        // Asked again before the first has been decoded.
+        let second = tickets.issue(a);
+        assert!(!tickets.is_current(a, first) && tickets.is_current(a, second));
+        // The other deck's requests are its own.
+        let other = tickets.issue(b);
+        assert!(tickets.is_current(a, second) && tickets.is_current(b, other));
+        // A track that was ready is put on the deck meanwhile.
+        tickets.cancel(a);
+        assert!(!tickets.is_current(a, second));
+        assert!(tickets.is_current(b, other));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_loaded_is_reported_not_waited_for() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let purpose = Purpose::Deck { deck: DeckId::A, ticket: 7 };
+        load_in_background(purpose, "/no/such/file.mp3".into(), None, tx, || {});
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(result.purpose, purpose);
+        assert!(result.result.is_err());
+    }
 }

@@ -92,7 +92,10 @@ impl Audio {
     pub fn refresh_outputs(&mut self) {
         match djane_audio::list_outputs(&self.host) {
             Ok(outputs) => self.outputs = outputs,
-            Err(e) => self.error = Some(format!("{e:#}")),
+            // "No sound" is for when there is none: with a stream running,
+            // a list that could not be made is not that.
+            Err(e) if self.stream.is_none() => self.error = Some(format!("{e:#}")),
+            Err(e) => eprintln!("audio: {e:#}"),
         }
     }
 
@@ -198,14 +201,17 @@ impl Audio {
                 self.error = Some(format!("\"{name}\" has gone"));
                 // Look for it straight away: the system may just have
                 // moved the sound to another default device.
-                self.looked_at = now - LOOK_AGAIN_EVERY;
+                self.looked_at = now.checked_sub(LOOK_AGAIN_EVERY).unwrap_or(now);
             }
         }
         if self.is_waiting() && now.saturating_duration_since(self.looked_at) >= LOOK_AGAIN_EVERY {
             self.looked_at = now;
             self.refresh_outputs();
+            // By the same rule as when it is opened: a device asked for
+            // by part of its name ("motu") is back when one with that in
+            // its name is.
             let there = match &self.wanted {
-                Some(name) => self.outputs.iter().any(|o| o.name == *name),
+                Some(wanted) => wanted_is_among(wanted, self.outputs.iter().map(|o| o.name.as_str())),
                 None => true,
             };
             if there {
@@ -236,9 +242,24 @@ impl Audio {
     }
 }
 
+/// Whether the device asked for as `wanted` is one of those with `names`.
+fn wanted_is_among<'a>(wanted: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.any(|name| djane_audio::name_matches(name, wanted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_asked_for_by_part_of_its_name_is_found_again() {
+        let there = ["MacBook Pro Speakers", "M4"];
+        assert!(wanted_is_among("M4", there.into_iter()));
+        assert!(wanted_is_among("m4", there.into_iter()));
+        assert!(wanted_is_among("macbook", there.into_iter()));
+        assert!(!wanted_is_among("KP3", there.into_iter()));
+        assert!(!wanted_is_among("M4", std::iter::empty()));
+    }
 
     #[test]
     fn a_stream_that_stops_asking_for_audio_is_noticed() {

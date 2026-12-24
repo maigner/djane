@@ -26,6 +26,11 @@ impl Combo {
         Combo { ctrl: true, alt: false, shift: false, cmd: false, key }
     }
 
+    /// Whether this is a key as it is typed: alone, or with Shift.
+    fn types(&self) -> bool {
+        !(self.ctrl || self.alt || self.cmd)
+    }
+
     /// Whether a key press with these modifiers held is this combination.
     fn matches(&self, key: Key, modifiers: &egui::Modifiers) -> bool {
         key == self.key
@@ -209,23 +214,34 @@ impl KeyMap {
 
     /// The shortcuts pressed in this frame, taken out of the frame's input
     /// so that nothing else acts on them as well.
-    pub fn take_pressed(&self, input: &mut egui::InputState) -> Vec<Target> {
+    ///
+    /// With `typing` (the cursor is in a text field), shortcuts on keys
+    /// that type are left to the field.
+    pub fn take_pressed(&self, input: &mut egui::InputState, typing: bool) -> Vec<Target> {
         let mut pressed = Vec::new();
+        let mut with_alt = false;
         input.events.retain(|event| {
             let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else {
                 return true;
             };
             match self.entries.iter().find(|(_, combo)| combo.matches(*key, modifiers)) {
-                Some((target, _)) => {
+                Some((_, combo)) if typing && combo.types() => true,
+                Some((target, combo)) => {
                     // A key held down acts once.
                     if !repeat {
                         pressed.push(*target);
                     }
+                    with_alt |= combo.alt;
                     false
                 }
                 None => true,
             }
         });
+        // On a Mac, Alt with a key also types a character (Alt+S: "ß").
+        // It belongs to the shortcut and is not text for anybody.
+        if with_alt {
+            input.events.retain(|event| !matches!(event, egui::Event::Text(_)));
+        }
         pressed
     }
 }
@@ -359,9 +375,40 @@ mod tests {
             key_event(Key::Q, egui::Modifiers { ctrl: true, shift: true, ..Default::default() }, false),
             key_event(Key::M, ctrl, false),
         ];
-        let (pressed, left) = frame(events, |i| map.take_pressed(i));
+        let (pressed, left) = frame(events, |i| map.take_pressed(i, false));
         assert_eq!(pressed, [play_a, Target::CrossfaderB]);
         assert_eq!(left, 2, "the two that are no shortcuts stay for others");
+    }
+
+    #[test]
+    fn keys_that_type_are_left_to_a_text_field() {
+        // Play on the space bar and on Alt+S, as one may set them oneself.
+        let play_a = Target::Deck(DeckId::A, DeckControl::Play);
+        let play_b = Target::Deck(DeckId::B, DeckControl::Play);
+        let space = Combo { ctrl: false, alt: false, shift: false, cmd: false, key: Key::Space };
+        let alt_s = Combo { ctrl: false, alt: true, shift: false, cmd: false, key: Key::S };
+        let map = KeyMap { entries: vec![(play_a, space), (play_b, alt_s)] };
+        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        let events = || {
+            vec![
+                key_event(Key::Space, egui::Modifiers::default(), false),
+                egui::Event::Text(" ".into()),
+                key_event(Key::S, alt, false),
+                // What Alt+S types on a Mac.
+                egui::Event::Text("ß".into()),
+            ]
+        };
+
+        // With the cursor in the search field, the space is a space; the
+        // Alt shortcut still acts, and its character is nobody's text.
+        let (pressed, left) = frame(events(), |i| map.take_pressed(i, true));
+        assert_eq!(pressed, [play_b]);
+        assert_eq!(left, 1, "the space bar's key press stays for the field");
+
+        // With the cursor nowhere, both act.
+        let (pressed, left) = frame(events(), |i| map.take_pressed(i, false));
+        assert_eq!(pressed, [play_a, play_b]);
+        assert_eq!(left, 0);
     }
 
     #[test]

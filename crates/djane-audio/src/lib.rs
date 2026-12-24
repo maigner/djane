@@ -51,6 +51,12 @@ pub fn list_outputs(host: &Host) -> Result<Vec<OutputInfo>> {
     Ok(outputs)
 }
 
+/// Whether a device called `name` is one that `query` asks for: its name
+/// contains the query, whatever the case of the letters.
+pub fn name_matches(name: &str, query: &str) -> bool {
+    name.to_lowercase().contains(&query.to_lowercase())
+}
+
 /// The default output device, or the single output device whose name
 /// contains `query` (case-insensitive). An exact name always wins.
 pub fn find_output(host: &Host, query: Option<&str>) -> Result<Device> {
@@ -61,7 +67,7 @@ pub fn find_output(host: &Host, query: Option<&str>) -> Result<Device> {
     let mut matches: Vec<Device> = host
         .output_devices()
         .context("cannot list output devices")?
-        .filter(|d| device_name(d).to_lowercase().contains(&needle))
+        .filter(|d| name_matches(&device_name(d), query))
         .collect();
     if let Some(exact) = matches.iter().position(|d| device_name(d).to_lowercase() == needle) {
         return Ok(matches.remove(exact));

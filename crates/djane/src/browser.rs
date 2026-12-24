@@ -21,6 +21,7 @@ use eframe::egui::{
 };
 
 use crate::app::clock;
+use crate::dialogs::Asked;
 
 const ROW_HEIGHT: f32 = 22.0;
 /// Colour of a tempo or key that goes with the deck that is playing.
@@ -30,8 +31,15 @@ const MISSING_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// Something the browser asks the rest of the app to do.
 pub enum Request {
-    /// Put a track on a deck.
-    Load { deck: DeckId, path: PathBuf },
+    /// Put a track on a deck. `entry` is its place in that deck's own
+    /// playlist, if it comes from there: it becomes the playlist's current
+    /// entry if the deck takes the track.
+    Load { deck: DeckId, path: PathBuf, entry: Option<usize> },
+    /// Put the next entry of a deck's playlist on the deck.
+    LoadNext(DeckId),
+    /// Open a file dialog; its answer comes back through
+    /// [`Browser::answer`].
+    Ask(Asked),
     /// Preview a track on the headphones; asking again for the track that is
     /// already playing stops it.
     Audition(PathBuf),
@@ -106,6 +114,8 @@ pub struct View<'a> {
     pub audition_loading: Option<&'a Path>,
     /// Whether the output device has outputs 3/4 for the headphones.
     pub cue_available: bool,
+    /// Whether each deck is playing: a playing deck takes no track.
+    pub deck_playing: [bool; 2],
     pub deck_colours: [Color32; 2],
     /// Looks up a track's tempo and key.
     pub facts: &'a dyn Fn(&Path) -> TrackFacts,
@@ -123,6 +133,9 @@ pub struct PlaylistUi {
     /// The playlist's file is there but could not be read: it is set
     /// aside before anything is written in its place.
     unreadable: bool,
+    /// The list as it was before it was last cleared, replaced, sorted or
+    /// had an entry removed.
+    undo: Option<Playlist>,
 }
 
 struct ScanJob {
@@ -210,7 +223,7 @@ impl Browser {
             };
             let unreadable = error.is_some();
             let list = Playlist::from_entries(entries);
-            PlaylistUi { deck, list, auto_load: false, file, error, unreadable }
+            PlaylistUi { deck, list, auto_load: false, file, error, unreadable, undo: None }
         });
 
         let mut browser = Browser {
@@ -363,11 +376,31 @@ impl Browser {
         self.scan.is_some()
     }
 
-    fn choose_folder(&mut self, ctx: &egui::Context) {
-        let Some(folder) = rfd::FileDialog::new().set_title("Music folder").pick_folder() else {
-            return;
-        };
-        self.set_music_folder(folder, ctx);
+    /// What was chosen in a file dialog the browser asked for.
+    pub fn answer(&mut self, asked: Asked, chosen: PathBuf, ctx: &egui::Context) {
+        match asked {
+            Asked::MusicFolder => self.set_music_folder(chosen, ctx),
+            Asked::PlaylistToOpen(index) if index < self.playlists.len() => {
+                match playlist::read(&chosen) {
+                    Ok(entries) => {
+                        self.remember_for_undo(index);
+                        self.playlists[index].list = Playlist::from_entries(entries);
+                        self.save_playlist(index);
+                    }
+                    Err(e) => self.playlists[index].error = Some(format!("{e:#}")),
+                }
+            }
+            Asked::PlaylistCopy(index) if index < self.playlists.len() => {
+                self.playlists[index].error = self.write_playlist(index, &chosen).err();
+            }
+            _ => {}
+        }
+    }
+
+    /// Keep a playlist as it is now, for "Undo" in its menu: before it is
+    /// cleared, replaced, sorted or has an entry removed.
+    fn remember_for_undo(&mut self, index: usize) {
+        self.playlists[index].undo = Some(self.playlists[index].list.clone());
     }
 
     /// Make `folder` the music folder, from now on.
@@ -423,11 +456,6 @@ impl Browser {
             }
         }
         changed
-    }
-
-    /// Ask for a music folder and make it the one.
-    pub fn choose_music_folder(&mut self, ctx: &egui::Context) {
-        self.choose_folder(ctx);
     }
 
     /// A track's name for display: from the library when it is known there.
@@ -543,7 +571,7 @@ impl Browser {
                 ui.label(RichText::new("Library").strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Folder…").on_hover_text("Choose the music folder").clicked() {
-                        self.choose_folder(ui.ctx());
+                        requests.push(Request::Ask(Asked::MusicFolder));
                     }
                     let can_rescan = self.music_folder().is_some() && self.scan.is_none();
                     if ui
@@ -772,15 +800,20 @@ impl Browser {
                 ui.label(RichText::new(title).strong().color(colour));
                 ui.weak(format!("{}", self.playlists[index].list.len()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.playlist_menu(ui, index, view);
+                    self.playlist_menu(ui, index, view, requests);
                     let has_next = self.playlists[index].list.next_index().is_some();
+                    let free = !view.deck_playing[index];
                     if ui
-                        .add_enabled(has_next, egui::Button::new("Load next"))
+                        .add_enabled(has_next && free, egui::Button::new("Load next"))
                         .on_hover_text(format!("Put the next entry on deck {}", deck.letter()))
+                        .on_disabled_hover_text(if free {
+                            "There is no next entry".to_string()
+                        } else {
+                            format!("Deck {} is playing: stop it to load another track", deck.letter())
+                        })
                         .clicked()
-                        && let Some(path) = self.advance(deck)
                     {
-                        requests.push(Request::Load { deck, path });
+                        requests.push(Request::LoadNext(deck));
                     }
                     let auto = &mut self.playlists[index].auto_load;
                     if ui
@@ -803,11 +836,13 @@ impl Browser {
             egui::ScrollArea::vertical()
                 .id_salt(("playlist-rows", index))
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                // Only the rows in view are laid out: a long list costs no
+                // more per frame than a short one.
+                .show_rows(ui, ROW_HEIGHT, self.playlists[index].list.len(), |ui, rows| {
                     if self.playlists[index].list.is_empty() {
                         ui.weak("Empty. Add tracks from the library with the A and B buttons, or drag them here.");
                     }
-                    self.playlist_rows(ui, index, view, requests, &mut edits);
+                    self.playlist_rows(ui, index, view, requests, &mut edits, rows);
                 });
         });
 
@@ -826,14 +861,17 @@ impl Browser {
         view: &View,
         requests: &mut Vec<Request>,
         edits: &mut Vec<Edit>,
+        rows: std::ops::Range<usize>,
     ) {
         let deck = self.playlists[index].deck;
         let colour = view.deck_colours[index];
         let current = self.playlists[index].list.current();
         let next = self.playlists[index].list.next_index();
+        let free = !view.deck_playing[index];
         let mut load: Option<usize> = None;
 
-        for (row, path) in self.playlists[index].list.entries().iter().enumerate() {
+        let entries = self.playlists[index].list.entries().iter().enumerate();
+        for (row, path) in entries.skip(rows.start).take(rows.len()) {
             let previewing = view.audition.as_ref().is_some_and(|a| a.path == path.as_path());
             let background = reserve_background(ui);
             let inner = row_layout(ui, |ui| {
@@ -848,8 +886,12 @@ impl Browser {
                     requests.push(Request::Audition(path.clone()));
                 }
                 if ui
-                    .add(egui::Button::new("Load").small())
+                    .add_enabled(free, egui::Button::new("Load").small())
                     .on_hover_text(format!("Put on deck {}", deck.letter()))
+                    .on_disabled_hover_text(format!(
+                        "Deck {} is playing: stop it to load another track",
+                        deck.letter()
+                    ))
                     .clicked()
                 {
                     load = Some(row);
@@ -867,6 +909,7 @@ impl Browser {
             });
 
             let label = inner.inner;
+            // (The app turns it away if the deck is playing, and says so.)
             if label.double_clicked() {
                 load = Some(row);
             }
@@ -893,9 +936,8 @@ impl Browser {
         }
 
         if let Some(row) = load {
-            let list = &mut self.playlists[index].list;
-            list.set_current(Some(row));
-            requests.push(Request::Load { deck, path: list.entries()[row].clone() });
+            let path = self.playlists[index].list.entries()[row].clone();
+            requests.push(Request::Load { deck, path, entry: Some(row) });
         }
     }
 
@@ -903,6 +945,7 @@ impl Browser {
         for edit in edits {
             match edit {
                 Edit::Remove(row) => {
+                    self.remember_for_undo(index);
                     self.playlists[index].list.remove(row);
                 }
                 Edit::Drop { item: DragItem::Track(path), before } => {
@@ -922,10 +965,17 @@ impl Browser {
         }
     }
 
-    fn playlist_menu(&mut self, ui: &mut egui::Ui, index: usize, view: &View) {
+    fn playlist_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        view: &View,
+        requests: &mut Vec<Request>,
+    ) {
         ui.menu_button("File", |ui| {
             let empty = self.playlists[index].list.is_empty();
             if ui.add_enabled(!empty, egui::Button::new("Sort by tempo")).clicked() {
+                self.remember_for_undo(index);
                 // Slowest first; tracks without a measured tempo go last.
                 self.playlists[index].list.sort_by_key(|path| match (view.facts)(path) {
                     TrackFacts::Known { bpm: Some(bpm), .. } => (0, (bpm * 100.0) as u64),
@@ -935,6 +985,7 @@ impl Browser {
                 ui.close();
             }
             if ui.add_enabled(!empty, egui::Button::new("Sort by key")).clicked() {
+                self.remember_for_undo(index);
                 // Round the wheel: 1A, 1B, 2A, …; unknown keys go last.
                 self.playlists[index].list.sort_by_key(|path| {
                     let key = match (view.facts)(path) {
@@ -947,33 +998,34 @@ impl Browser {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Open…").clicked() {
-                if let Some(file) =
-                    rfd::FileDialog::new().add_filter("Playlist", &["m3u8", "m3u"]).pick_file()
-                {
-                    match playlist::read(&file) {
-                        Ok(entries) => {
-                            self.playlists[index].list = Playlist::from_entries(entries);
-                            self.save_playlist(index);
-                        }
-                        Err(e) => self.playlists[index].error = Some(format!("{e:#}")),
-                    }
-                }
+            if ui.button("Open…").on_hover_text("Replace this playlist by one from a file").clicked() {
+                requests.push(Request::Ask(Asked::PlaylistToOpen(index)));
                 ui.close();
             }
             if ui.button("Save a copy as…").clicked() {
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Playlist", &["m3u8", "m3u"])
-                    .set_file_name(format!("playlist-{}.m3u8", self.playlists[index].deck.letter()))
-                    .save_file()
-                {
-                    self.playlists[index].error = self.write_playlist(index, &file).err();
-                }
+                requests.push(Request::Ask(Asked::PlaylistCopy(index)));
                 ui.close();
             }
             if ui.add_enabled(!empty, egui::Button::new("Clear")).clicked() {
+                self.remember_for_undo(index);
                 self.playlists[index].list.clear();
                 self.save_playlist(index);
+                ui.close();
+            }
+            ui.separator();
+            let undo = egui::Button::new("Undo");
+            if ui
+                .add_enabled(self.playlists[index].undo.is_some(), undo)
+                .on_hover_text(
+                    "Bring the playlist back as it was before it was last cleared, replaced, \
+                     sorted or had an entry removed",
+                )
+                .clicked()
+            {
+                if let Some(before) = self.playlists[index].undo.take() {
+                    self.playlists[index].list = before;
+                    self.save_playlist(index);
+                }
                 ui.close();
             }
         });
@@ -1104,6 +1156,7 @@ mod tests {
             audition: None,
             audition_loading: None,
             cue_available: true,
+            deck_playing: [false; 2],
             deck_colours: [Color32::LIGHT_BLUE, Color32::GOLD],
             facts: &|_| TrackFacts::Unknown,
             reference: None,
@@ -1117,6 +1170,92 @@ mod tests {
 
     fn key(key: Key, modifiers: Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn a_playlist_that_was_cleared_replaced_or_cut_can_be_brought_back() {
+        let (mut b, ctx, paths) = browser("undo");
+        b.add_to_playlist(0, track("new-order-blue-monday.mp3"));
+        b.add_to_playlist(0, track("Sub Folder/track02.mp3"));
+        let both = names(&b, 0);
+
+        // An entry removed with its × button.
+        b.apply_edits(0, vec![Edit::Remove(0)]);
+        assert_eq!(names(&b, 0).len(), 1);
+        b.playlists[0].list = b.playlists[0].undo.take().unwrap();
+        assert_eq!(names(&b, 0), both);
+
+        // Another playlist opened in its place, from a file that is not
+        // UTF-8 at that: what was there is kept for Undo.
+        let other = paths.playlist("a").with_file_name("other.m3u");
+        std::fs::write(&other, format!("{}\n", track("Sub Folder/untagged file.MP3").display())).unwrap();
+        b.answer(Asked::PlaylistToOpen(0), other.clone(), &ctx);
+        assert_eq!(names(&b, 0), ["untagged file"]);
+        assert_eq!(playlist::read(&paths.playlist("a")).unwrap().len(), 1, "saved as the deck's playlist");
+        let before = b.playlists[0].undo.clone().unwrap();
+        assert_eq!(before.entries().len(), 2);
+
+        // A copy saved elsewhere leaves the playlist as it is.
+        let copy = paths.playlist("a").with_file_name("copy.m3u8");
+        b.answer(Asked::PlaylistCopy(0), copy.clone(), &ctx);
+        assert_eq!(playlist::read(&copy).unwrap(), b.playlists[0].list.entries());
+        // A file that cannot be read is reported, and changes nothing.
+        b.answer(Asked::PlaylistToOpen(0), paths.playlist("a").with_file_name("none.m3u"), &ctx);
+        assert!(b.playlists[0].error.is_some());
+        assert_eq!(names(&b, 0), ["untagged file"]);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_set_aside_not_written_over() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/tests/set-aside");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::all_in(&dir);
+        std::fs::write(paths.settings_file(), "music_folder = [oops").unwrap();
+        std::fs::write(paths.playlist("a"), [0xff, 0xfe, b'\n']).unwrap();
+        // A folder where a playlist file should be: it cannot be read.
+        std::fs::create_dir_all(paths.playlist("b")).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut b = Browser::new(paths.clone(), Some(music()), &ctx);
+        finish_scan(&mut b);
+        assert!(b.notice.as_ref().is_some_and(|n| n.contains("not valid")), "{:?}", b.notice);
+        assert!(b.playlists[1].error.is_some());
+        // Nothing has been touched so far.
+        assert_eq!(std::fs::read_to_string(paths.settings_file()).unwrap(), "music_folder = [oops");
+
+        // The first change of a setting: the old file is kept next to it.
+        assert!(b.update_settings(|s| s.buffer_frames = 512));
+        let aside = paths.settings_file().with_file_name("settings.toml.bad");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "music_folder = [oops");
+        assert_eq!(Settings::load(&paths.settings_file()).unwrap().buffer_frames, 512);
+        assert!(b.notice.as_ref().is_some_and(|n| n.contains("settings.toml.bad")), "{:?}", b.notice);
+        // Later changes do not set anything aside again.
+        std::fs::remove_file(&aside).unwrap();
+        assert!(b.update_settings(|s| s.buffer_frames = 128));
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn a_music_folder_that_has_gone_keeps_the_library_from_last_time() {
+        let (mut b, ctx, paths) = browser("folder-gone");
+        assert_eq!(b.library.len(), 3);
+        let index = std::fs::read_to_string(paths.library_index()).unwrap();
+
+        // The next start finds the folder gone (its disk is not plugged
+        // in): pretend by pointing the index and the browser at a folder
+        // that is not there.
+        let gone = PathBuf::from("/no/such/music/folder");
+        let moved = index.replace(&music().display().to_string(), &gone.display().to_string());
+        std::fs::write(paths.library_index(), &moved).unwrap();
+        let mut again = Browser::new(paths.clone(), Some(gone), &ctx);
+        assert_eq!(again.library.len(), 3, "shown from the index straight away");
+        finish_scan(&mut again);
+        assert_eq!(again.library.len(), 3, "and still there after the scan that found nothing to read");
+        assert!(again.notice.as_ref().is_some_and(|n| n.contains("Cannot read the music folder")));
+        assert_eq!(std::fs::read_to_string(paths.library_index()).unwrap(), moved, "the index is as it was");
+        // (`b` is only here to have made the index.)
+        b.poll();
     }
 
     #[test]

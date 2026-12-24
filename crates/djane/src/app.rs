@@ -20,9 +20,10 @@ use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, ve
 use crate::analysis::{Analyser, Status};
 use crate::audio::Audio;
 use crate::clock::ClockUi;
+use crate::dialogs::{Asked, Dialogs};
 use crate::keys::{self, KeyMap};
 use crate::browser::{AuditionView, Browser, DragItem, Reference, Request, TrackFacts, View};
-use crate::loader::{self, LoadResult, Loaded, Purpose};
+use crate::loader::{self, LoadResult, Loaded, Purpose, Tickets};
 use crate::midi::{Midi, bipolar};
 use crate::settings_window::{Change, Facts, SettingsWindow};
 use crate::trackpad::{self, DeckView, ScrollGesture, ScrollWatch};
@@ -50,6 +51,10 @@ const MOUSE_SCRATCH_DELAY_S: f64 = 0.04;
 const METER_FLOOR_DB: f32 = -48.0;
 /// How long the clip lamp stays lit after the master last clipped.
 const CLIP_HOLD: Duration = Duration::from_millis(1500);
+/// How long a deck says that it has turned a track away.
+const REFUSAL_SHOWN: Duration = Duration::from_secs(3);
+/// How long a deck's error stands in place of the track's name.
+const ERROR_SHOWN: Duration = Duration::from_secs(8);
 
 /// What the app was started with.
 pub struct Options {
@@ -130,6 +135,10 @@ struct DeckUi {
     /// Name of a file that is being decoded for this deck.
     loading: Option<String>,
     error: Option<String>,
+    /// When `error` came up: after a while it makes room for the title.
+    error_at: Option<Instant>,
+    /// When a track was last turned away because the deck was playing.
+    refused_at: Option<Instant>,
     pitch_percent: f32,
     /// How far the pitch control reaches, in percent either way.
     pitch_range: f32,
@@ -148,8 +157,11 @@ struct DeckUi {
 
     /// Where the deck was drawn last frame, for files dropped onto it.
     rect: Rect,
-    /// Where its zoomed waveform was drawn last frame, for scrolling on it.
+    /// Where its zoomed waveform was drawn last frame, for scrolling on it,
+    /// and on which layer of the window: a window lying over it is on
+    /// another.
     zoom_rect: Rect,
+    zoom_layer: Option<egui::LayerId>,
 }
 
 impl DeckUi {
@@ -160,6 +172,8 @@ impl DeckUi {
             track: None,
             loading: None,
             error: None,
+            error_at: None,
+            refused_at: None,
             pitch_percent: 0.0,
             pitch_range: PITCH_RANGES[0],
             pitch_held: false,
@@ -171,6 +185,7 @@ impl DeckUi {
             scratch: None,
             rect: Rect::NOTHING,
             zoom_rect: Rect::NOTHING,
+            zoom_layer: None,
         }
     }
 
@@ -185,6 +200,8 @@ pub struct App {
     browser: Browser,
     analyser: Analyser,
     preload: Preload,
+    /// Which decode for each deck is the one still wanted.
+    tickets: Tickets,
     audition: Option<Audition>,
     audition_loading: Option<PathBuf>,
     /// Whether each deck was playing a frame ago, to notice a track ending.
@@ -218,6 +235,11 @@ pub struct App {
     remembered_at: Instant,
     loads_tx: Sender<LoadResult>,
     loads_rx: Receiver<LoadResult>,
+    /// The system's file dialog, while one is open.
+    dialogs: Dialogs,
+    /// Closing the window: asked for while a deck plays, and agreed to.
+    quit_asked: bool,
+    quit_agreed: bool,
     clipped_at: Option<Instant>,
     /// Highest engine load over the last second or so, for display.
     load: f32,
@@ -277,6 +299,7 @@ impl App {
             browser,
             analyser,
             preload: Preload::default(),
+            tickets: Tickets::default(),
             audition: None,
             audition_loading: None,
             was_playing: [false; 2],
@@ -299,6 +322,9 @@ impl App {
             remembered_at: Instant::now(),
             loads_tx,
             loads_rx,
+            dialogs: Dialogs::default(),
+            quit_asked: shown_for_a_picture("quit-question"),
+            quit_agreed: false,
             clipped_at: None,
             load: 0.0,
             load_sampled_at: Instant::now(),
@@ -314,7 +340,8 @@ impl App {
         for (deck, path) in DeckId::ALL.into_iter().zip(options.files) {
             if let Some(path) = path {
                 let result = loader::load(&path, Some(app.analyser.store()));
-                app.finish_load(LoadResult { purpose: Purpose::Deck(deck), path, result });
+                let ticket = app.tickets.issue(deck);
+                app.finish_load(LoadResult { purpose: Purpose::Deck { deck, ticket }, path, result });
             }
         }
         app
@@ -329,19 +356,49 @@ impl App {
         });
     }
 
+    /// Whether a track may be put on `deck` now: not while it plays.
+    /// Loading stops a deck, and a slip of the hand (a double-click in the
+    /// playlist, a key next to the one meant) must not stop the music. The
+    /// deck says so for a moment when a track is turned away.
+    fn deck_takes_a_track(&mut self, deck: DeckId) -> bool {
+        let playing = self.audio.shared().deck(deck).is_playing();
+        if playing {
+            self.decks[deck.index()].refused_at = Some(Instant::now());
+        }
+        !playing
+    }
+
     /// Put a file on a deck: at once if it is the preloaded one, otherwise
-    /// after decoding it in the background.
-    fn load_to_deck(&mut self, deck: DeckId, path: PathBuf, ctx: &egui::Context) {
+    /// after decoding it in the background. Not on a deck that is playing;
+    /// returns whether the deck took it.
+    fn load_to_deck(&mut self, deck: DeckId, path: PathBuf, ctx: &egui::Context) -> bool {
+        if !self.deck_takes_a_track(deck) {
+            return false;
+        }
         let d = deck.index();
         if self.preload.ready[d].as_ref().is_some_and(|(ready, _)| *ready == path)
             && let Some((path, loaded)) = self.preload.ready[d].take()
         {
+            // Whatever is still being decoded for this deck is not wanted
+            // any more.
+            self.tickets.cancel(deck);
             self.put_on_deck(deck, &path, Ok(loaded));
-            return;
+            return true;
         }
         self.decks[d].loading = Some(self.browser.name_of(&path));
         self.decks[d].error = None;
-        self.decode(Purpose::Deck(deck), path, ctx);
+        let ticket = self.tickets.issue(deck);
+        self.decode(Purpose::Deck { deck, ticket }, path, ctx);
+        true
+    }
+
+    /// Put the next entry of a deck's playlist on the deck.
+    fn load_next(&mut self, deck: DeckId, ctx: &egui::Context) {
+        if self.deck_takes_a_track(deck)
+            && let Some(path) = self.browser.advance(deck)
+        {
+            self.load_to_deck(deck, path, ctx);
+        }
     }
 
     fn put_on_deck(&mut self, deck: DeckId, path: &Path, result: Result<Loaded, String>) {
@@ -365,16 +422,33 @@ impl App {
                 let grid = ui_deck.track.as_ref().and_then(|t| t.sidecar.as_ref()).and_then(engine_grid);
                 self.audio.send(Command::Load { deck, track });
                 self.audio.send(Command::SetGrid { deck, grid });
+                // The track that was on the deck did not "play to its end"
+                // by being replaced; see `auto_load`.
+                self.was_playing[deck.index()] = false;
             }
             Err(message) => {
                 ui_deck.error = Some(format!("{}: {message}", file_stem(path)));
+                ui_deck.error_at = Some(Instant::now());
             }
         }
     }
 
     fn finish_load(&mut self, load: LoadResult) {
         match load.purpose {
-            Purpose::Deck(deck) => self.put_on_deck(deck, &load.path, load.result),
+            Purpose::Deck { deck, ticket } => {
+                // Asked for before something else was put on the deck, and
+                // only now decoded: it has been overtaken. A deck that has
+                // been started in the meantime is left alone, too.
+                if !self.tickets.is_current(deck, ticket) {
+                    return;
+                }
+                if self.audio.shared().deck(deck).is_playing() {
+                    self.decks[deck.index()].loading = None;
+                    self.decks[deck.index()].refused_at = Some(Instant::now());
+                    return;
+                }
+                self.put_on_deck(deck, &load.path, load.result);
+            }
             Purpose::Preload(deck) => {
                 let d = deck.index();
                 if self.preload.pending[d].as_ref() != Some(&load.path) {
@@ -450,9 +524,22 @@ impl App {
 
     fn handle(&mut self, request: Request, ctx: &egui::Context) {
         match request {
-            Request::Load { deck, path } => self.load_to_deck(deck, path, ctx),
+            Request::Load { deck, path, entry } => {
+                // An entry of the deck's own playlist becomes the current
+                // one, if the deck takes it.
+                if self.load_to_deck(deck, path, ctx)
+                    && let Some(entry) = entry
+                {
+                    self.browser.playlists[deck.index()].list.set_current(Some(entry));
+                }
+            }
+            Request::LoadNext(deck) => self.load_next(deck, ctx),
+            Request::Ask(what) => self.dialogs.ask(what),
             Request::Audition(path) => {
-                if self.audition.as_ref().is_some_and(|a| a.path == path) {
+                // Asked for again: stop it, also while it is still being
+                // decoded.
+                let on_its_way = self.audition_loading.as_ref() == Some(&path);
+                if on_its_way || self.audition.as_ref().is_some_and(|a| a.path == path) {
                     self.stop_audition();
                 } else {
                     self.audition_loading = Some(path.clone());
@@ -537,10 +624,14 @@ impl App {
     /// nudges the deck, up and down scratches it.
     fn trackpad(&mut self, ctx: &egui::Context) {
         let (frame, now) = ctx.input(|i| (self.scroll.take(&i.events, i.time), i.time));
-        let hovered = trackpad::deck_under(
-            ctx.pointer_hover_pos(),
-            [self.decks[0].zoom_rect, self.decks[1].zoom_rect],
-        );
+        // The waveform under the pointer, if it is the waveform that is
+        // there and not a window (settings, MIDI, a menu) lying over it:
+        // two fingers scrolling in such a window must not take hold of the
+        // record underneath.
+        let pointer = ctx.pointer_hover_pos();
+        let on_top = pointer.and_then(|at| ctx.layer_id_at(at));
+        let hovered = trackpad::deck_under(pointer, [self.decks[0].zoom_rect, self.decks[1].zoom_rect])
+            .filter(|&deck| on_top.is_some() && on_top == self.decks[deck].zoom_layer);
         let views = DeckId::ALL.map(|deck| {
             let ui_deck = &self.decks[deck.index()];
             // A deck the mouse is scratching is left to the mouse.
@@ -641,8 +732,22 @@ impl App {
 
     /// The keyboard: shortcuts, and typing to search.
     fn keyboard(&mut self, ctx: &egui::Context) {
-        for target in ctx.input_mut(|i| self.keys.take_pressed(i)) {
+        // With the cursor in a text field, keys that type (a shortcut of
+        // one's own on a plain key, say Space for play) are for the field.
+        let typing = ctx.text_edit_focused();
+        for target in ctx.input_mut(|i| self.keys.take_pressed(i, typing)) {
             self.press(target, ctx);
+        }
+        // ⌘Q asks the window to close, which asks first while a deck plays
+        // (see `closing`). The system's own Quit would end the app there
+        // and then; it is switched off where the window is made.
+        #[cfg(target_os = "macos")]
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::MAC_CMD, egui::Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        #[cfg(target_os = "macos")]
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::MAC_CMD, egui::Key::M)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         // With the cursor in no field, what is typed is a search.
         if ctx.memory(|m| m.focused().is_none()) {
@@ -704,11 +809,7 @@ impl App {
             DeckControl::KeyLock => {
                 self.audio.send(Command::SetKeyLock { deck: id, on: !key_lock });
             }
-            DeckControl::LoadNext => {
-                if let Some(path) = self.browser.advance(id) {
-                    self.load_to_deck(id, path, ctx);
-                }
-            }
+            DeckControl::LoadNext => self.load_next(id, ctx),
             DeckControl::One => {
                 // Where the ears are, as for the ONE button on the screen.
                 let position_s = self.heard_position_s(id);
@@ -770,7 +871,10 @@ impl App {
         }
         match self.analyser.store().write(&track.path, sidecar) {
             Ok(_) => self.analyser.note(&track.path, sidecar),
-            Err(e) => deck.error = Some(format!("The correction could not be saved: {e:#}")),
+            Err(e) => {
+                deck.error = Some(format!("The correction could not be saved: {e:#}"));
+                deck.error_at = Some(Instant::now());
+            }
         }
         // Sync goes by the grid as it is now.
         let grid = engine_grid(sidecar);
@@ -814,9 +918,59 @@ impl App {
         Some(Reference { bpm, key, range_percent: PITCH_RANGES[0] as f64 })
     }
 
+    /// The window is asked to close (its red button, or ⌘Q): not while a
+    /// deck plays, without asking first. Ending the music is one key away
+    /// from starting a deck.
+    fn closing(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.quit_agreed {
+            return;
+        }
+        let shared = self.audio.shared();
+        if DeckId::ALL.iter().any(|&deck| shared.deck(deck).is_playing()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_asked = true;
+        }
+    }
+
+    /// The question put before closing while a deck plays.
+    fn quit_question(&mut self, ctx: &egui::Context) {
+        if !self.quit_asked {
+            return;
+        }
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::new("quit-question")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.label(RichText::new("A deck is playing.").strong());
+            ui.label("Quitting stops the music.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Keep playing").clicked() {
+                    answer = Some(false);
+                }
+                if ui.button("Quit").clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+        // A click beside it, or Escape, is "keep playing".
+        if modal.should_close() {
+            answer.get_or_insert(false);
+        }
+        match answer {
+            Some(true) => {
+                self.quit_agreed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(false) => self.quit_asked = false,
+            None => {}
+        }
+    }
+
     fn stop_audition(&mut self) {
         self.audio.send(Command::StopAudition);
         self.audition = None;
+        // One that is still being decoded is not to start when it is ready.
+        self.audition_loading = None;
     }
 
     /// Forget the preview once it has played to its end.
@@ -946,7 +1100,7 @@ impl App {
         };
         for change in self.settings_window.show(ctx, &facts) {
             match change {
-                Change::ChooseMusicFolder => self.browser.choose_music_folder(ctx),
+                Change::ChooseMusicFolder => self.dialogs.ask(Asked::MusicFolder),
                 Change::KeyLock(on) => {
                     self.browser.update_settings(|s| s.key_lock = on);
                 }
@@ -1008,8 +1162,24 @@ impl App {
         }
         let waiting = self.analyser.pending();
         if waiting > 0 {
-            ui.spinner();
-            ui.label(format!("analysing {waiting} {}", if waiting == 1 { "track" } else { "tracks" }));
+            let paused = self.analyser.is_paused();
+            if !paused {
+                ui.spinner();
+            }
+            let tracks = if waiting == 1 { "track" } else { "tracks" };
+            ui.label(format!("{} {waiting} {tracks}", if paused { "analysis paused:" } else { "analysing" }));
+            let button = egui::Button::new(if paused { "Go on" } else { "Pause" }).small();
+            if ui
+                .add(button)
+                .on_hover_text(
+                    "Analysis runs behind everything else, but it does take processing power. \
+                     Pause it during a set if the sound is at risk; the track being analysed \
+                     is finished first.",
+                )
+                .clicked()
+            {
+                self.analyser.set_paused(!paused);
+            }
         }
     }
 
@@ -1058,12 +1228,26 @@ impl App {
                         ui.label(RichText::new(text).strong());
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if let Some(name) = &deck.loading {
+                        if deck.refused_at.is_some_and(|at| at.elapsed() < REFUSAL_SHOWN) {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Playing: stop the deck to load another track",
+                            );
+                        } else if let Some(name) = &deck.loading {
                             ui.spinner();
                             ui.label(format!("Loading {name}…"));
-                        } else if let Some(message) = &deck.error {
+                        } else if let Some(message) = deck.error.as_ref().filter(|_| {
+                            // In full for a while, or for as long as there
+                            // is no track to name instead.
+                            deck.track.is_none() || deck.error_at.is_none_or(|at| at.elapsed() < ERROR_SHOWN)
+                        }) {
                             ui.colored_label(ui.visuals().error_fg_color, message);
                         } else if deck.track.is_some() {
+                            // An error that has had its time stays as a
+                            // mark; what it said is under the pointer.
+                            if let Some(message) = &deck.error {
+                                ui.colored_label(ui.visuals().error_fg_color, "!").on_hover_text(message);
+                            }
                             ui.add(egui::Label::new(RichText::new(&deck.title).strong()).truncate());
                         } else {
                             ui.weak("Empty. Press Load, or drop a file here.");
@@ -1098,6 +1282,7 @@ impl App {
             };
             let zoomed = waveform::zoomed(ui, detail, duration, shown_s, ZOOM_HEIGHT, colour, grid);
             self.decks[index].zoom_rect = zoomed.response.rect;
+            self.decks[index].zoom_layer = Some(zoomed.response.layer_id);
             if self.decks[index].track.is_some() {
                 self.mouse_scratch(ui, index, &zoomed, position_s, duration);
             }
@@ -1107,23 +1292,27 @@ impl App {
                 let has_track = self.decks[index].track.is_some();
                 let play = egui::Button::new(if playing { "⏸ Pause" } else { "▶ Play" })
                     .min_size(vec2(84.0, 28.0));
+                // The buttons do what the same buttons on a controller and
+                // the keyboard's shortcuts do, by the same code.
+                let ctx = ui.ctx().clone();
+                let press = |app: &mut App, control| app.press(Target::Deck(id, control), &ctx);
                 if ui.add_enabled(has_track, play).clicked() {
-                    self.audio.send(Command::SetPlaying { deck: id, playing: !playing });
+                    press(self, DeckControl::Play);
                 }
 
-                let deck = &mut self.decks[index];
-                let cue = egui::Button::new("🎧 CUE").selected(deck.cue).min_size(vec2(70.0, 28.0));
+                let cue =
+                    egui::Button::new("🎧 CUE").selected(self.decks[index].cue).min_size(vec2(70.0, 28.0));
                 if ui.add(cue).on_hover_text("Send this deck to the headphones").clicked() {
-                    deck.cue = !deck.cue;
-                    let on = deck.cue;
-                    self.audio.send(Command::SetCue { deck: id, on });
+                    press(self, DeckControl::Cue);
                 }
 
-                if ui.add(egui::Button::new("Load…").min_size(vec2(60.0, 28.0))).clicked()
-                    && let Some(path) =
-                        rfd::FileDialog::new().add_filter("MP3 audio", &["mp3"]).pick_file()
+                let load = egui::Button::new("Load…").min_size(vec2(60.0, 28.0));
+                if ui
+                    .add_enabled(!playing, load)
+                    .on_disabled_hover_text("Stop the deck to load another track")
+                    .clicked()
                 {
-                    self.load_to_deck(id, path, ui.ctx());
+                    self.dialogs.ask(Asked::TrackFor(id));
                 }
 
                 let other = if index == 0 { "B" } else { "A" };
@@ -1136,7 +1325,7 @@ impl App {
                     ))
                     .clicked()
                 {
-                    self.audio.send(Command::Sync { deck: id });
+                    press(self, DeckControl::Sync);
                 }
                 let hold = egui::Button::new("Hold").selected(held).min_size(vec2(44.0, 28.0));
                 if ui
@@ -1147,7 +1336,7 @@ impl App {
                     ))
                     .clicked()
                 {
-                    self.audio.send(Command::SetSyncHold { deck: id, on: !held });
+                    press(self, DeckControl::Hold);
                 }
                 let key = egui::Button::new("KEY").selected(key_lock).min_size(vec2(44.0, 28.0));
                 if ui
@@ -1159,7 +1348,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.audio.send(Command::SetKeyLock { deck: id, on: !key_lock });
+                    press(self, DeckControl::KeyLock);
                 }
             });
 
@@ -1169,10 +1358,7 @@ impl App {
                 ui.label("Pitch");
                 let deck = &mut self.decks[index];
                 ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
-                let slider = egui::Slider::new(&mut deck.pitch_percent, -deck.pitch_range..=deck.pitch_range)
-                    .fixed_decimals(2)
-                    .suffix(" %");
-                let response = ui.add(slider);
+                let response = ui.add(pitch_slider(&mut deck.pitch_percent, deck.pitch_range));
                 deck.pitch_held = response.dragged() || response.has_focus();
                 let mut changed = reset_on_double_click(response, &mut deck.pitch_percent, 0.0);
                 if ui.small_button("0").on_hover_text("Back to original speed").clicked() {
@@ -1316,9 +1502,9 @@ impl App {
         // A library track or playlist entry dragged onto the deck is loaded.
         if let Some(item) = frame.response.dnd_release_payload::<DragItem>()
             && let Some(path) = self.browser.path_of(&item)
+            && self.load_to_deck(id, path, ui.ctx())
         {
             self.browser.mark_loaded(id, &item);
-            self.load_to_deck(id, path, ui.ctx());
         }
     }
 
@@ -1444,6 +1630,15 @@ impl eframe::App for App {
         while let Ok(load) = self.loads_rx.try_recv() {
             self.finish_load(load);
         }
+        if let Some((asked, chosen)) = self.dialogs.poll(ctx) {
+            match asked {
+                Asked::TrackFor(deck) => {
+                    self.load_to_deck(deck, chosen, ctx);
+                }
+                _ => self.browser.answer(asked, chosen, ctx),
+            }
+        }
+        self.closing(ctx);
         #[cfg(feature = "screenshot")]
         crate::shot::step(ctx);
         self.keyboard(ctx);
@@ -1473,6 +1668,17 @@ impl eframe::App for App {
         if self.audio.shared().take_clipped() {
             self.clipped_at = Some(Instant::now());
         }
+
+        // Keep playheads and meters moving. Asked for here and not where
+        // the window is drawn: all of the above (a lost audio device, the
+        // next track of a playlist, the settings) has to go on while the
+        // window is hidden or minimised, when nothing is drawn.
+        let shared = self.audio.shared();
+        let moving = DeckId::ALL.iter().any(|&d| shared.deck(d).is_playing())
+            || shared.audition().is_playing()
+            || self.browser.is_scanning();
+        let interval = if moving { 16 } else { 100 };
+        ctx.request_repaint_after(Duration::from_millis(interval));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1508,6 +1714,7 @@ impl eframe::App for App {
                 audition_loading: self.audition_loading.as_deref(),
                 cue_available: self.audio.routing == Routing::MasterCue
                     && self.audio.has_cue_outputs(),
+                deck_playing: DeckId::ALL.map(|d| self.audio.shared().deck(d).is_playing()),
                 deck_colours: DECK_COLOURS,
                 facts: &facts,
                 reference: self.reference(),
@@ -1520,14 +1727,7 @@ impl eframe::App for App {
 
         self.midi_window(ui.ctx());
         self.settings(ui.ctx());
-
-        // Keep playheads and meters moving.
-        let shared = self.audio.shared();
-        let moving = DeckId::ALL.iter().any(|&d| shared.deck(d).is_playing())
-            || shared.audition().is_playing()
-            || self.browser.is_scanning();
-        let interval = if moving { 16 } else { 100 };
-        ui.ctx().request_repaint_after(Duration::from_millis(interval));
+        self.quit_question(ui.ctx());
     }
 }
 
@@ -1670,6 +1870,21 @@ fn tapped_tempo(
 
 /// Put a control back to `default` when it is double-clicked. Returns whether
 /// the control's value changed this frame, by dragging or by the reset.
+/// The pitch control: `percent` within ±`range`.
+///
+/// It shows two decimals, and rounds what the user sets to them. A value
+/// it is merely given to show is left as it is ("clamping" on edits only):
+/// that is the speed the engine has set for sync, such as −2.34375 %, and
+/// were the control to round it, it would report that as a change by the
+/// user. Which would be sent to the engine as a new speed, slightly off
+/// the matched one, and end a sync hold in the frame it began.
+fn pitch_slider(percent: &mut f32, range: f32) -> egui::Slider<'_> {
+    egui::Slider::new(percent, -range..=range)
+        .fixed_decimals(2)
+        .clamping(egui::SliderClamping::Edits)
+        .suffix(" %")
+}
+
 fn reset_on_double_click(response: egui::Response, value: &mut f32, default: f32) -> bool {
     if response.double_clicked() {
         *value = default;
@@ -1880,6 +2095,60 @@ mod tests {
         assert_eq!(semitones_of(0.94), -1);
         assert_eq!(semitones_of(2.0), 12);
         assert_eq!(semitones_of(0.0), 0);
+    }
+
+    #[test]
+    fn the_pitch_control_reports_what_the_user_does_and_nothing_else() {
+        use eframe::egui::{self, Event, PointerButton, RawInput, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let frame = |percent: &mut f32, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut seen = (egui::Rect::NOTHING, false);
+            let _ = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().slider_width = 400.0;
+                let response = ui.add(super::pitch_slider(percent, 8.0));
+                seen = (response.rect, response.changed());
+            });
+            seen
+        };
+
+        // A speed the engine has set for sync: 125 against 128 BPM. The
+        // control shows it and leaves it alone. (Rounded to the two
+        // decimals shown and reported as changed, it went back to the
+        // engine as a new speed and ended the sync hold.)
+        let matched = ((125.0 / 128.0 - 1.0) * 100.0) as f32;
+        let mut percent = matched;
+        for _ in 0..4 {
+            let (_, changed) = frame(&mut percent, vec![]);
+            assert!(!changed);
+            assert_eq!(percent, matched);
+        }
+
+        // Dragged by the user, it is a change, to two decimals.
+        let (rect, _) = frame(&mut percent, vec![]);
+        let from = rect.left_center() + vec2(150.0, 0.0);
+        let button = |pressed: bool, pos| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut percent, vec![Event::PointerMoved(from)]);
+        frame(&mut percent, vec![button(true, from)]);
+        let mut changed = false;
+        for step in 1..=4 {
+            let at = from + vec2(13.0 * step as f32, 0.0);
+            changed |= frame(&mut percent, vec![Event::PointerMoved(at)]).1;
+        }
+        frame(&mut percent, vec![button(false, from + vec2(52.0, 0.0))]);
+        assert!(changed);
+        assert_ne!(percent, matched);
+        assert!(((percent * 100.0).round() / 100.0 - percent).abs() < 1e-5, "{percent}");
     }
 
     #[test]

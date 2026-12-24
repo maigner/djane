@@ -20,6 +20,11 @@ rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 
+# For switching off the menu bar's standard menu (see main.rs); the same
+# winit that eframe uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30.13", default-features = false }
+
 [features]
 # For pictures of the window, to check its layout. Running with
 # EFRAME_SCREENSHOT_TO=<file.png> saves the window's second frame and exits

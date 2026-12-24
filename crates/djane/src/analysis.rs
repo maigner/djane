@@ -5,10 +5,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use djane_analysis::analyse::analyse;
 use djane_analysis::sidecar::{Sidecar, Store};
+
+/// How often paused analysis looks whether it may go on.
+const PAUSE_CHECK: Duration = Duration::from_millis(200);
 
 /// What the lists show about a track.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,35 +50,76 @@ enum State {
 
 pub struct Analyser {
     store: Store,
-    jobs: Sender<PathBuf>,
+    /// Tracks to look at: a thread reads what is on disk about each, and
+    /// passes on to analysis the ones that need it.
+    asked: Sender<PathBuf>,
     results: Receiver<(PathBuf, Result<Sidecar, String>)>,
     /// Summaries of sidecars found on disk by [`Analyser::learn_existing`].
     found: Receiver<(PathBuf, Summary)>,
     found_tx: Sender<(PathBuf, Summary)>,
     wake: Arc<dyn Fn() + Send + Sync>,
     states: HashMap<PathBuf, State>,
+    /// Whether analysis is held back: tracks waiting for it stay waiting.
+    paused: Arc<AtomicBool>,
 }
 
 impl Analyser {
     /// `wake` is called from the worker thread whenever a result is ready.
     pub fn new(store: Store, wake: impl Fn() + Send + Sync + 'static) -> Analyser {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (asked, asked_queue) = channel::<PathBuf>();
         let (jobs, job_queue) = channel::<PathBuf>();
         let (result_tx, results) = channel();
         let (found_tx, found) = channel();
+
+        // Looking at what is on disk about a track: its sidecar, whether
+        // the file is there. Quick, but not quick enough for a frame of
+        // the window when it is hundreds of tracks at once, or a disk that
+        // takes its time. Tracks that are already analysed are known from
+        // here at once, without waiting behind ones that are not.
+        let (reader_store, reader_results, reader_wake) = (store.clone(), result_tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            lower_priority();
+            for path in asked_queue {
+                let known = match reader_store.read(&path) {
+                    Some(sidecar) if sidecar.is_complete() => Some(Ok(sidecar)),
+                    _ if !path.exists() => Some(Err("the file is not there".to_string())),
+                    _ => None,
+                };
+                let passed_on = match known {
+                    Some(result) => reader_results.send((path, result)).is_ok(),
+                    None => jobs.send(path).is_ok(),
+                };
+                if !passed_on {
+                    break; // the app is closing
+                }
+                reader_wake();
+            }
+        });
+
         let worker_store = store.clone();
         let worker_wake = wake.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let worker_paused = paused.clone();
         std::thread::spawn(move || {
             lower_priority();
             for path in job_queue {
-                let result = match analyse(&worker_store, &path, false) {
-                    Ok(analysis) => {
+                while worker_paused.load(Ordering::Relaxed) {
+                    std::thread::sleep(PAUSE_CHECK);
+                }
+                // A file that analysis gives up on altogether is a file
+                // that could not be analysed, not the end of all analysis:
+                // every later track would say "analysing…" for good.
+                let attempt = std::panic::AssertUnwindSafe(|| analyse(&worker_store, &path, false));
+                let result = match std::panic::catch_unwind(attempt) {
+                    Ok(Ok(analysis)) => {
                         if let Some(error) = analysis.not_kept {
                             eprintln!("sidecar: {error:#}");
                         }
                         Ok(analysis.sidecar)
                     }
-                    Err(e) => Err(format!("{e:#}")),
+                    Ok(Err(e)) => Err(format!("{e:#}")),
+                    Err(_) => Err("the file could not be analysed".to_string()),
                 };
                 if result_tx.send((path, result)).is_err() {
                     break; // the app is closing
@@ -81,7 +127,7 @@ impl Analyser {
                 worker_wake();
             }
         });
-        Analyser { store, jobs, results, found, found_tx, wake, states: HashMap::new() }
+        Analyser { store, asked, results, found, found_tx, wake, states: HashMap::new(), paused }
     }
 
     /// Read the sidecars these tracks already have, in the background, so
@@ -106,21 +152,26 @@ impl Analyser {
         &self.store
     }
 
+    /// Hold analysis back, or let it go on. The track being analysed at
+    /// the moment is finished; reading what is already known goes on.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     /// Make sure this track's tempo and key are known or on their way.
+    /// Nothing is read here: this is called for every playlist entry in
+    /// every frame, and for a whole library at once.
     pub fn want(&mut self, path: &Path) {
         if self.states.contains_key(path) {
             return;
         }
-        let state = match self.store.read(path) {
-            Some(sidecar) if sidecar.is_complete() => State::Done(Summary::of(&sidecar)),
-            _ if !path.exists() => State::Failed,
-            _ => {
-                // The worker only stops when the app closes.
-                let _ = self.jobs.send(path.to_path_buf());
-                State::Pending
-            }
-        };
-        self.states.insert(path.to_path_buf(), state);
+        // The threads only stop when the app closes.
+        let _ = self.asked.send(path.to_path_buf());
+        self.states.insert(path.to_path_buf(), State::Pending);
     }
 
     /// Take in finished analyses. Call once per frame. Returns whether
@@ -222,6 +273,7 @@ mod tests {
         // A new start reads the sidecar instead of analysing again.
         let mut fresh = Analyser::new(Store::default(), || {});
         fresh.want(&track);
+        wait_until(&mut fresh, |a| a.pending() == 0);
         assert!(matches!(fresh.status(&track), Status::Done(_)));
 
         // Existing sidecars can also be picked up in bulk, without asking
@@ -234,10 +286,32 @@ mod tests {
         assert!(matches!(bulk.status(&unanalysed), Status::Unknown));
         assert!(!Store::beside(&unanalysed).exists());
 
-        // A missing file is marked as such and not queued.
+        // A missing file is marked as such, and so is one that is no music;
+        // tracks asked about after them are still looked at.
         let missing = dir.join("gone.mp3");
+        let broken = dir.join("broken.mp3");
+        std::fs::write(&broken, b"this is not an MP3 file").unwrap();
         fresh.want(&missing);
+        fresh.want(&broken);
+        fresh.want(&unanalysed);
+        wait_until(&mut fresh, |a| a.pending() == 0);
         assert!(matches!(fresh.status(&missing), Status::Failed));
-        assert_eq!(fresh.pending(), 0);
+        assert!(matches!(fresh.status(&broken), Status::Failed));
+        assert!(matches!(fresh.status(&unanalysed), Status::Done(_)));
+
+        // Paused, analysis waits; what is known already is still read.
+        let mut held = Analyser::new(Store::default(), || {});
+        held.set_paused(true);
+        let another = dir.join("another.mp3");
+        std::fs::copy(&track, &another).unwrap();
+        held.want(&another);
+        held.want(&track);
+        wait_until(&mut held, |a| matches!(a.status(&track), Status::Done(_)));
+        std::thread::sleep(Duration::from_millis(300));
+        held.poll();
+        assert!(matches!(held.status(&another), Status::Pending));
+        held.set_paused(false);
+        wait_until(&mut held, |a| a.pending() == 0);
+        assert!(matches!(held.status(&another), Status::Done(_)));
     }
 }

@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod browser;
 mod clock;
+mod dialogs;
 mod keys;
 mod loader;
 mod midi;
@@ -67,6 +68,15 @@ fn main() -> Result<()> {
         // The screenshot hook only exists in the OpenGL renderer.
         #[cfg(feature = "screenshot")]
         renderer: eframe::Renderer::Glow,
+        // Without the menu bar's standard menu: its Quit (⌘Q) ends the app
+        // at once, music and all, and ⌘Q is next to the keys that start
+        // the decks. The app takes ⌘Q itself and asks first while a deck
+        // is playing.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+        })),
         ..Default::default()
     };
 
