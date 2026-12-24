@@ -25,6 +25,9 @@ const SLEEP_SHORT_OF_TICK_NS: u64 = 2_000_000;
 /// A tick this late is not sent any more: the thread was held up (the
 /// computer slept, say), and a burst of old ticks would help nobody.
 const GIVE_UP_AFTER_NS: u64 = 250_000_000;
+/// The furthest the clock can be set off against the decks, either way,
+/// in milliseconds.
+pub const MAX_OFFSET_MS: f64 = 200.0;
 
 /// The clock's settings as kept in `clock.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,11 +52,25 @@ impl ClockSettings {
     /// A missing file gives the defaults: no outputs, so no clock.
     pub fn load(file: &Path) -> Result<ClockSettings> {
         match std::fs::read_to_string(file) {
-            Ok(text) => toml::from_str(&text)
+            Ok(text) => toml::from_str::<ClockSettings>(&text)
+                .map(ClockSettings::within_limits)
                 .with_context(|| format!("the clock settings file {} is not valid", file.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ClockSettings::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", file.display())),
         }
+    }
+
+    /// The same settings with what a hand-edited file may hold put right:
+    /// an offset that is no number or out of range, a port named twice
+    /// (which would get every tick twice, and run at double tempo).
+    pub fn within_limits(mut self) -> ClockSettings {
+        self.offset_ms = if self.offset_ms.is_finite() {
+            self.offset_ms.clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS)
+        } else {
+            0.0
+        };
+        self.ports = without_repeats(std::mem::take(&mut self.ports));
+        self
     }
 
     pub fn save(&self, file: &Path) -> Result<()> {
@@ -111,6 +128,9 @@ struct Cells {
     /// The latest a tick has gone out since this was last asked for, in
     /// microseconds.
     worst_late_us: AtomicU32,
+    /// How many outputs are open: with none, the thread has nobody to be
+    /// on time for.
+    outputs: AtomicU32,
 }
 
 struct Output {
@@ -125,10 +145,26 @@ pub struct ClockOut {
     outputs: Arc<Mutex<Vec<Output>>>,
     wanted: Vec<String>,
     available: Vec<String>,
+    /// Names of the outputs that are open, as of the last refresh.
+    open: Vec<String>,
     lister: Option<MidiOutput>,
     thread: Option<JoinHandle<()>>,
+    /// The thread could not be started: there is no clock in this run.
+    no_thread: bool,
     /// Why the clock cannot be sent somewhere, if it cannot.
     pub error: Option<String>,
+}
+
+const NO_THREAD: &str = "the clock's thread could not be started";
+
+fn without_repeats(names: Vec<String>) -> Vec<String> {
+    let mut once: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if !once.contains(&name) {
+            once.push(name);
+        }
+    }
+    once
 }
 
 impl ClockOut {
@@ -145,16 +181,18 @@ impl ClockOut {
                 .spawn(move || run(&engine, &control, &cells, &outputs))
                 .ok()
         };
-        let error = thread.is_none().then(|| "the clock's thread could not be started".to_string());
+        let no_thread = thread.is_none();
         ClockOut {
             control,
             cells,
             outputs,
             wanted: Vec::new(),
             available: Vec::new(),
+            open: Vec::new(),
             lister: None,
             thread,
-            error,
+            no_thread,
+            error: no_thread.then(|| NO_THREAD.to_string()),
         }
     }
 
@@ -169,13 +207,20 @@ impl ClockOut {
     }
 
     pub fn set_offset_ms(&self, offset_ms: f64) {
-        self.control(|c| c.offset_ns = (offset_ms * 1e6) as i64);
+        let offset_ms = if offset_ms.is_finite() { offset_ms } else { 0.0 };
+        let offset_ns = (offset_ms.clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS) * 1e6) as i64;
+        self.control(|c| c.offset_ns = offset_ns);
     }
 
     /// Start the sampler on the master's next ONE (stopping it first if it
-    /// runs).
-    pub fn start_on_one(&self) {
-        self.control(|c| c.start = true);
+    /// runs). Returns `false`, and does nothing, if the clock goes nowhere:
+    /// "running" with no sampler to hear it would be a lie.
+    pub fn start_on_one(&self) -> bool {
+        let sending = !self.open.is_empty();
+        if sending {
+            self.control(|c| c.start = true);
+        }
+        sending
     }
 
     pub fn stop(&self) {
@@ -212,7 +257,7 @@ impl ClockOut {
     /// Choose the outputs the clock goes to, by name. They are opened at
     /// the next [`ClockOut::refresh_ports`], and whenever they turn up.
     pub fn set_ports(&mut self, names: Vec<String>) {
-        self.wanted = names;
+        self.wanted = without_repeats(names);
     }
 
     pub fn wanted_ports(&self) -> &[String] {
@@ -224,9 +269,11 @@ impl ClockOut {
         &self.available
     }
 
-    /// Names of the outputs the clock is going to right now.
-    pub fn open_ports(&self) -> Vec<String> {
-        self.outputs.lock().map(|o| o.iter().map(|o| o.name.clone()).collect()).unwrap_or_default()
+    /// Names of the outputs the clock is going to, as of the last refresh.
+    /// (Kept on this side, so that asking does not take the lock the
+    /// clock's thread sends under.)
+    pub fn open_ports(&self) -> &[String] {
+        &self.open
     }
 
     /// Look which MIDI outputs exist; open the chosen ones that are there,
@@ -249,7 +296,7 @@ impl ClockOut {
             lister.ports().iter().filter_map(|p| lister.port_name(p).ok()).collect();
         let mut changed = present != self.available;
         self.available = present;
-        self.error = None;
+        self.error = self.no_thread.then(|| NO_THREAD.to_string());
 
         // Close what should not be open. Closing happens after the lock is
         // let go, so the clock's thread never waits for it.
@@ -264,9 +311,20 @@ impl ClockOut {
             Err(_) => Vec::new(),
         };
         changed |= !closed.is_empty();
-        drop(closed);
+        // A sampler that was started and is now taken off the clock (its
+        // output unticked) is stopped first: it would stand there in play,
+        // or run on by itself.
+        let running = self.status().transport == Transport::Running;
+        for mut output in closed {
+            if running && !output.failed && self.available.contains(&output.name) {
+                let _ = output.connection.send(&[Message::Stop.byte()]);
+            }
+        }
 
-        let open = self.open_ports();
+        let mut open: Vec<String> = match self.outputs.lock() {
+            Ok(outputs) => outputs.iter().map(|o| o.name.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
         for name in self.wanted.clone() {
             if open.contains(&name) || !self.available.contains(&name) {
                 continue;
@@ -274,13 +332,20 @@ impl ClockOut {
             match connect(&name) {
                 Ok(connection) => {
                     if let Ok(mut outputs) = self.outputs.lock() {
-                        outputs.push(Output { name, connection, failed: false });
+                        outputs.push(Output { name: name.clone(), connection, failed: false });
+                        open.push(name);
                         changed = true;
                     }
                 }
                 Err(e) => self.error = Some(format!("cannot send to \"{name}\": {e}")),
             }
         }
+        self.cells.outputs.store(open.len() as u32, Ordering::Relaxed);
+        // With the last output gone there is no sampler running any more.
+        if open.is_empty() && self.status().transport != Transport::Stopped {
+            self.stop();
+        }
+        self.open = open;
         changed
     }
 }
@@ -405,7 +470,16 @@ fn run(engine: &Shared, control: &Mutex<Control>, cells: &Cells, outputs: &Mutex
 
         match clock.next_due_ns() {
             Some(due) if due <= now + STEER_EVERY_NS => {
-                wait_until(due);
+                // With an output to send to, be there on the dot: awake
+                // for the last millisecond. With none, nobody hears the
+                // tick; the clock is only kept going, and the processor
+                // left to the audio.
+                let sending = cells.outputs.load(Ordering::Relaxed) > 0;
+                if sending {
+                    wait_until(due);
+                } else {
+                    std::thread::sleep(Duration::from_nanos(due.saturating_sub(now).max(200_000)));
+                }
                 let late_ns = now_ns().saturating_sub(due);
                 if late_ns > GIVE_UP_AFTER_NS {
                     clock.skip_to(now_ns());
@@ -415,7 +489,9 @@ fn run(engine: &Shared, control: &Mutex<Control>, cells: &Cells, outputs: &Mutex
                     send(outputs, message);
                 }
                 cells.ticks.fetch_add(1, Ordering::Relaxed);
-                cells.worst_late_us.fetch_max((late_ns / 1000) as u32, Ordering::Relaxed);
+                if sending {
+                    cells.worst_late_us.fetch_max((late_ns / 1000) as u32, Ordering::Relaxed);
+                }
             }
             // Look at the decks again in a while, but be back well before
             // the next tick: a sleep may end late.
@@ -458,5 +534,14 @@ mod tests {
         assert!(partial.ports.is_empty());
         std::fs::write(&file, "ports = 3").unwrap();
         assert!(ClockSettings::load(&file).is_err());
+
+        // Values a hand-edited file may hold are put right: a port named
+        // twice would get every tick twice.
+        std::fs::write(&file, "ports = [\"M4\", \"KP3\", \"M4\"]\noffset_ms = -inf\n").unwrap();
+        let tamed = ClockSettings::load(&file).unwrap();
+        assert_eq!(tamed.ports, ["M4", "KP3"]);
+        assert_eq!(tamed.offset_ms, 0.0);
+        std::fs::write(&file, "offset_ms = 1e12\n").unwrap();
+        assert_eq!(ClockSettings::load(&file).unwrap().offset_ms, MAX_OFFSET_MS);
     }
 }

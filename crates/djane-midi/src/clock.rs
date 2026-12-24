@@ -29,6 +29,12 @@ const SNAP_BEATS: f64 = 0.02;
 /// Tempi outside this range, in beats per second, are not followed: 30 to
 /// 480 beats per minute.
 const TEMPO_RANGE: (f64, f64) = (0.5, 8.0);
+/// With both decks playing, the clock goes over to deck A when the
+/// crossfader is below the first of these and to deck B when it is above
+/// the second; in between it stays with the deck it follows. A crossfader
+/// on a controller comes in steps and may flicker by one of them: resting
+/// near the middle, it must not send the clock from deck to deck.
+const FADER_SWITCH: (f32, f32) = (0.45, 0.55);
 
 /// Which deck the clock follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +96,8 @@ pub struct Clock {
     /// its tempo from the one before.
     followed: Option<DeckId>,
     gliding: bool,
+    /// Whether there was a deck to follow at the last look.
+    had_master: bool,
     transport: Transport,
     /// Ticks in a bar of the master.
     bar_ticks: i64,
@@ -133,18 +141,19 @@ impl Clock {
         let usable = |deck: DeckId| {
             let beat = &report.decks[deck.index()];
             let tempo_ok = (TEMPO_RANGE.0..=TEMPO_RANGE.1).contains(&beat.beats_per_second);
-            (beat.steady && beat.beats_per_bar > 0 && tempo_ok).then_some(deck)
+            (beat.steady && beat.beats_per_bar > 0 && tempo_ok && beat.beat.is_finite()).then_some(deck)
         };
         match self.master_choice {
             MasterChoice::Deck(deck) => usable(deck),
             MasterChoice::Auto => match (usable(DeckId::A), usable(DeckId::B)) {
-                (Some(_), Some(_)) => Some(if report.crossfader < 0.5 {
+                (Some(_), Some(_)) => Some(if report.crossfader < FADER_SWITCH.0 {
                     DeckId::A
-                } else if report.crossfader > 0.5 {
+                } else if report.crossfader > FADER_SWITCH.1 {
                     DeckId::B
                 } else {
-                    // Dead centre: stay with the deck being followed.
-                    self.master.unwrap_or(DeckId::A)
+                    // Around the middle: stay with the deck being followed;
+                    // with none yet, the side the crossfader leans to.
+                    self.master.unwrap_or(if report.crossfader > 0.5 { DeckId::B } else { DeckId::A })
                 }),
                 (a, b) => a.or(b),
             },
@@ -166,6 +175,7 @@ impl Clock {
         self.steered_ns = now_ns;
 
         self.master = self.pick_master(report);
+        let had_master = std::mem::replace(&mut self.had_master, self.master.is_some());
         let Some(master) = self.master else {
             // Nothing to follow: carry on at the tempo there was.
             self.rate = self.tempo;
@@ -174,8 +184,11 @@ impl Clock {
         let deck = &report.decks[master.index()];
         self.bar_ticks = deck.beats_per_bar as i64 * TICKS_PER_BEAT;
 
+        // Another deck to follow, or the same one back after a while with
+        // none (stopped, and perhaps given another track meanwhile): its
+        // tempo is glided to, not jumped to. A sampler would stumble.
         let first = self.tempo == 0.0;
-        if self.followed.replace(master) != Some(master) {
+        if self.followed.replace(master) != Some(master) || !had_master {
             self.gliding = !first;
         }
         if self.gliding {
@@ -187,7 +200,7 @@ impl Clock {
         }
 
         // The master's beat at the moment whose tick goes out now.
-        let heard_ns = now_ns as i64 - self.offset_ns;
+        let heard_ns = (now_ns as i64).saturating_sub(self.offset_ns);
         let beat = deck.beat + (heard_ns - report.at_ns as i64) as f64 / 1e9 * deck.beats_per_second;
         let mut off = beat - self.phase;
         if self.transport == Transport::Running {
@@ -240,9 +253,20 @@ impl Clock {
     /// The clock could not run for a while (the computer was busy or
     /// asleep): leave out the ticks that are overdue instead of sending
     /// them all at once.
+    ///
+    /// A running sampler counts the ticks it gets, so what is left out for
+    /// it is a whole number of bars: it stands still for that long and
+    /// then goes on where it would be, on the beat and on the bar.
     pub fn skip_to(&mut self, now_ns: u64) {
         self.advance(now_ns);
-        self.next_tick = (self.phase * TICKS_PER_BEAT as f64).ceil() as i64;
+        let next = (self.phase * TICKS_PER_BEAT as f64).ceil() as i64;
+        if self.transport == Transport::Running {
+            let cycle = if self.bar_ticks > 0 { self.bar_ticks } else { TICKS_PER_BEAT };
+            let left_out = (next - self.next_tick).max(0);
+            self.next_tick += (left_out + cycle - 1) / cycle * cycle;
+        } else {
+            self.next_tick = next;
+        }
     }
 }
 
@@ -615,6 +639,90 @@ mod tests {
         clock.skip_to(5 * S);
         let due = clock.next_due_ns().unwrap();
         assert!((5 * S..5 * S + 21 * MS).contains(&due), "{due}");
+    }
+
+    #[test]
+    fn a_running_sampler_is_left_out_whole_bars_only() {
+        let mut clock = Clock::default();
+        let deck = Playing { one_ns: 0, bps: 2.0 };
+        clock.start();
+        let sent = run(&mut clock, S, 4 * S, |now| report(Some(deck), None, now, 12 * MS, 0.5));
+        assert!(sent.iter().any(|(_, m)| *m == Message::Start));
+        assert_eq!(clock.transport(), Transport::Running);
+        // The thread did not run for 1.3 seconds: 62 ticks and a bit.
+        let before = clock.next_tick;
+        clock.skip_to(4 * S + 1300 * MS);
+        let left_out = clock.next_tick - before;
+        assert_eq!(left_out, 96, "one whole bar of four beats, where 63 ticks were overdue");
+        // The sampler stands still until then, and goes on on the beat.
+        let sent = run(&mut clock, 4 * S + 1300 * MS, 9 * S, |now| report(Some(deck), None, now, 12 * MS, 0.5));
+        let first = ticks(&sent)[0];
+        assert!(first > 4 * S + 1300 * MS && first < 6 * S + 100 * MS, "{first}");
+        for tick in ticks_after(&sent, 7 * S) {
+            assert!(off_beat_s(&deck, tick).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn a_crossfader_flickering_around_the_middle_does_not_change_the_master() {
+        let a = Playing { one_ns: 0, bps: 2.0 };
+        let b = Playing { one_ns: 100 * MS, bps: 2.2 };
+        let mut clock = Clock::default();
+        run(&mut clock, 0, S, |now| report(Some(a), Some(b), now, 12 * MS, 0.2));
+        assert_eq!(clock.master(), Some(A));
+        // Steps 63 and 64 of a controller's 127, in turn.
+        let mut masters = Vec::new();
+        let mut now = S;
+        while now < 3 * S {
+            let fader = if (now / (5 * MS)).is_multiple_of(2) { 63.0 / 127.0 } else { 64.0 / 127.0 };
+            clock.steer(&report(Some(a), Some(b), now, 12 * MS, fader), now);
+            masters.push(clock.master());
+            now += 5 * MS;
+        }
+        assert!(masters.iter().all(|m| *m == Some(A)));
+        assert!((clock.bpm().unwrap() - 120.0).abs() < 1e-9, "the tempo was not pulled about");
+        // Clearly over: B. Back to the middle: still B.
+        run(&mut clock, 3 * S, 4 * S, |now| report(Some(a), Some(b), now, 12 * MS, 0.6));
+        assert_eq!(clock.master(), Some(B));
+        run(&mut clock, 4 * S, 5 * S, |now| report(Some(a), Some(b), now, 12 * MS, 0.5));
+        assert_eq!(clock.master(), Some(B));
+
+        // With no deck followed yet, the side the crossfader leans to.
+        let mut fresh = Clock::default();
+        fresh.steer(&report(Some(a), Some(b), 0, 12 * MS, 0.52), 0);
+        assert_eq!(fresh.master(), Some(B));
+    }
+
+    #[test]
+    fn the_same_deck_back_with_another_tempo_is_glided_to() {
+        let slow = Playing { one_ns: 0, bps: 2.1 };
+        let fast = Playing { one_ns: 0, bps: 2.9 };
+        let mut clock = Clock::default();
+        clock.start();
+        let mut sent = run(&mut clock, 0, 3 * S, |now| report(Some(slow), None, now, 12 * MS, 0.0));
+        // The deck stops, gets another track, and plays again.
+        sent.extend(run(&mut clock, 3 * S, 4 * S, |now| report(None, None, now, 12 * MS, 0.0)));
+        sent.extend(run(&mut clock, 4 * S, 8 * S, |now| report(Some(fast), None, now, 12 * MS, 0.0)));
+        assert!((clock.bpm().unwrap() - 174.0).abs() < 0.01);
+        // From 126 to 174 BPM the ticks come 28 % closer together. Not from
+        // one tick to the next, though: by a few per cent at a time.
+        for pair in ticks(&sent).windows(3) {
+            let (first, second) = ((pair[1] - pair[0]) as f64, (pair[2] - pair[1]) as f64);
+            assert!((second / first - 1.0).abs() < 0.1, "a jump from {first} to {second} ns");
+        }
+    }
+
+    #[test]
+    fn a_report_that_is_not_a_number_is_not_followed() {
+        let mut clock = Clock::default();
+        let deck = Playing { one_ns: 0, bps: 2.0 };
+        run(&mut clock, 0, S, |now| report(Some(deck), None, now, 12 * MS, 0.0));
+        let mut broken = report(Some(deck), None, S, 12 * MS, 0.0);
+        broken.decks[0].beat = f64::NAN;
+        clock.offset_ns = i64::MIN;
+        clock.steer(&broken, S);
+        assert_eq!(clock.master(), None);
+        assert!(clock.next_due_ns().is_some_and(|due| due < 2 * S), "the clock carries on");
     }
 
     #[test]

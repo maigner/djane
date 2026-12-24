@@ -14,14 +14,22 @@ const LOOK_FOR_PORTS_EVERY: Duration = Duration::from_secs(1);
 /// How long the lamp stays lit after a message.
 const LAMP_HOLD: Duration = Duration::from_millis(150);
 const LAMP_LIT: Color32 = Color32::from_rgb(110, 220, 120);
+/// A changed mapping is written to its file once it has stood this long:
+/// not on every step of a value being dragged.
+const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 pub struct Midi {
     /// `None` if MIDI could not be set up at all.
     input: Option<MidiIn>,
     file: PathBuf,
     mapping: Mapping,
-    /// The mapping the listener has, and the file holds.
+    /// The mapping the listener has.
     applied: Mapping,
+    /// Since when the file no longer holds the mapping.
+    unsaved_since: Option<Instant>,
+    /// The mapping file is there but could not be read: it is set aside
+    /// before a mapping is written in its place.
+    file_unreadable: bool,
     pub pad_mode: PadMode,
     /// The thing waiting for a control to be moved, while learning.
     learning: Option<Target>,
@@ -53,6 +61,8 @@ impl Midi {
             file,
             applied: mapping.clone(),
             mapping,
+            unsaved_since: None,
+            file_unreadable: file_error.is_some(),
             pad_mode: PadMode::Fade,
             learning: None,
             ports: Vec::new(),
@@ -126,7 +136,22 @@ impl Midi {
             self.learn(None);
         }
         self.apply_mapping_if_changed();
+        if self.unsaved_since.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
+            self.save_now();
+        }
         events
+    }
+
+    /// Write a changed mapping to its file now: when it has stood a while,
+    /// and when the app closes.
+    pub fn save_now(&mut self) {
+        if self.unsaved_since.take().is_none() {
+            return;
+        }
+        if std::mem::take(&mut self.file_unreadable) {
+            djane_files::set_aside(&self.file);
+        }
+        self.file_error = self.mapping.save(&self.file).err().map(|e| format!("{e:#}"));
     }
 
     /// Start waiting for a control to give to `target`, or stop waiting.
@@ -137,7 +162,8 @@ impl Midi {
         }
     }
 
-    /// Hand a changed mapping to the listener and write it to its file.
+    /// Hand a changed mapping to the listener, at once, and note that it
+    /// is to be written to its file.
     fn apply_mapping_if_changed(&mut self) {
         if self.mapping == self.applied {
             return;
@@ -146,7 +172,7 @@ impl Midi {
         if let Some(input) = &self.input {
             input.set_mapping(self.mapping.clone());
         }
-        self.file_error = self.mapping.save(&self.file).err().map(|e| format!("{e:#}"));
+        self.unsaved_since = Some(Instant::now());
     }
 
     fn lamp_lit(&self) -> bool {
@@ -196,6 +222,12 @@ impl Midi {
         });
         if let Some(message) = &self.file_error {
             ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
+        let dropped = self.input.as_ref().map_or(0, MidiIn::dropped);
+        if dropped > 0 {
+            ui.weak(format!(
+                "{dropped} movements of the controller came to nothing: there was no sound running to act on them."
+            ));
         }
 
         ui.horizontal(|ui| {

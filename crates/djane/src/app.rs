@@ -1536,6 +1536,7 @@ impl Drop for App {
         // Whatever was changed in the last second is kept too, and a
         // sampler that was started is stopped.
         self.remember_now();
+        self.midi.save_now();
         self.clock.shut_down();
         // Then leave at once. On macOS the window system now and then
         // raises an error while the window is being taken down after this

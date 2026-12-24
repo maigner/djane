@@ -2,10 +2,11 @@
 //! later, and passing what arrives through the [`Router`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use djane_engine::{CommandSender, Shared};
+use djane_engine::{Command, CommandSender, Shared};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 
 use crate::map::Mapping;
@@ -16,10 +17,14 @@ use crate::router::{Event, Router, Setup};
 const CLIENT_NAME: &str = "djane";
 /// Ports of our own (the clock output, later) are not listened to.
 const OWN_PORT_PREFIX: &str = "djane";
+/// How often a let-go the engine has not taken is offered to it again.
+const RETRY_EVERY: Duration = Duration::from_millis(20);
 
 /// A message as it comes off a port: when, and its first three bytes. A
-/// length of zero is not a message but the note that a port has gone.
+/// length of zero is not a message but the note that the port has gone.
 struct Raw {
+    /// Which port: its number among the ports opened in this run.
+    port: u32,
     stamp_us: u64,
     bytes: [u8; 3],
     len: usize,
@@ -27,6 +32,7 @@ struct Raw {
 
 struct Port {
     name: String,
+    number: u32,
     /// Dropping this stops listening.
     _connection: MidiInputConnection<()>,
 }
@@ -37,7 +43,11 @@ pub struct MidiIn {
     events: Receiver<Event>,
     /// How many messages have come in, of any kind the app reads.
     received: Arc<AtomicU64>,
+    /// How many commands the engine did not take because its queue was
+    /// full: nobody was running it.
+    dropped: Arc<AtomicU64>,
     ports: Vec<Port>,
+    ports_opened: u32,
     /// Kept for looking up which ports exist.
     lister: Option<MidiInput>,
     /// Why MIDI is not working, if it is not.
@@ -65,10 +75,41 @@ impl MidiIn {
         let worker_setup = setup.clone();
         let received = Arc::new(AtomicU64::new(0));
         let worker_received = received.clone();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker_dropped = dropped.clone();
         std::thread::spawn(move || {
             let mut router = Router::default();
-            for raw in raw_rx {
+            // The port whose pad holds a record, and letting-go commands
+            // the engine has not taken yet (its queue was full): those are
+            // tried again until it does, or a record would stay held.
+            let mut holding_port = None;
+            let mut owed: Vec<Command> = Vec::new();
+            loop {
+                let raw = if owed.is_empty() {
+                    match raw_rx.recv() {
+                        Ok(raw) => Some(raw),
+                        Err(_) => return, // the app is closing
+                    }
+                } else {
+                    match raw_rx.recv_timeout(RETRY_EVERY) {
+                        Ok(raw) => Some(raw),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                };
+                owed.retain(|command| match command {
+                    Command::ScratchEnd { deck } => !sender.send(Command::ScratchEnd { deck: *deck }),
+                    _ => false,
+                });
+                let Some(raw) = raw else {
+                    continue;
+                };
                 let output = if raw.len == 0 {
+                    // Only the port the finger is on takes the record with
+                    // it when it goes; others come and go as they like.
+                    if holding_port != Some(raw.port) {
+                        continue;
+                    }
                     router.release()
                 } else {
                     let Some(message) = parse(&raw.bytes[..raw.len]) else {
@@ -81,8 +122,20 @@ impl MidiIn {
                     router.handle(raw.stamp_us as f64 / 1e6, message, &setup, engine.as_ref())
                 };
                 for command in output.commands {
-                    sender.send(command);
+                    let end = match &command {
+                        Command::ScratchEnd { deck } => Some(*deck),
+                        _ => None,
+                    };
+                    // An end that is owed goes before a new one, in order.
+                    let waits = end.is_some() && !owed.is_empty();
+                    if waits || !sender.send(command) {
+                        worker_dropped.fetch_add(1, Ordering::Relaxed);
+                        if let Some(deck) = end {
+                            owed.push(Command::ScratchEnd { deck });
+                        }
+                    }
                 }
+                holding_port = router.holds_a_record().then_some(raw.port);
                 let woke = !output.events.is_empty();
                 for event in output.events {
                     if event_tx.send(event).is_err() {
@@ -100,7 +153,9 @@ impl MidiIn {
             raw: raw_tx,
             events: event_rx,
             received,
+            dropped,
             ports: Vec::new(),
+            ports_opened: 0,
             lister: None,
             error: None,
         }
@@ -128,13 +183,14 @@ impl MidiIn {
             .filter(|name| !name.starts_with(OWN_PORT_PREFIX))
             .collect();
 
-        let before = self.ports.len();
-        self.ports.retain(|port| present.contains(&port.name));
-        let mut changed = self.ports.len() != before;
-        if changed {
+        let (kept, gone): (Vec<Port>, Vec<Port>) =
+            std::mem::take(&mut self.ports).into_iter().partition(|port| present.contains(&port.name));
+        self.ports = kept;
+        let mut changed = !gone.is_empty();
+        for port in gone {
             // A controller pulled out with a finger on its pad must not
             // leave a record held for ever.
-            let _ = self.raw.send(Raw { stamp_us: 0, bytes: [0; 3], len: 0 });
+            let _ = self.raw.send(Raw { port: port.number, stamp_us: 0, bytes: [0; 3], len: 0 });
         }
 
         self.error = None;
@@ -142,9 +198,11 @@ impl MidiIn {
             if self.ports.iter().any(|p| p.name == name) {
                 continue;
             }
-            match self.listen(&name) {
+            let number = self.ports_opened;
+            match self.listen(&name, number) {
                 Ok(connection) => {
-                    self.ports.push(Port { name, _connection: connection });
+                    self.ports_opened += 1;
+                    self.ports.push(Port { name, number, _connection: connection });
                     changed = true;
                 }
                 Err(e) => self.error = Some(format!("cannot listen to \"{name}\": {e}")),
@@ -153,7 +211,7 @@ impl MidiIn {
         changed
     }
 
-    fn listen(&self, name: &str) -> Result<MidiInputConnection<()>, String> {
+    fn listen(&self, name: &str, number: u32) -> Result<MidiInputConnection<()>, String> {
         // The library hands the client over to each connection, so every
         // port gets a client of its own.
         let mut input = MidiInput::new(CLIENT_NAME).map_err(|e| e.to_string())?;
@@ -171,7 +229,8 @@ impl MidiIn {
                 &port,
                 "djane-in",
                 move |stamp_us, bytes, _| {
-                    let mut message = Raw { stamp_us, bytes: [0; 3], len: bytes.len().min(3) };
+                    let len = bytes.len().min(3);
+                    let mut message = Raw { port: number, stamp_us, bytes: [0; 3], len };
                     message.bytes[..message.len].copy_from_slice(&bytes[..message.len]);
                     // The worker only stops when the app closes.
                     let _ = raw.send(message);
@@ -190,6 +249,13 @@ impl MidiIn {
     /// a controller is alive.
     pub fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
+    }
+
+    /// How many commands could not be handed to the engine so far because
+    /// nothing was running it (no sound for a while). Other than a let-go,
+    /// which is tried again, those are lost.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// What has come in for the window since the last call.

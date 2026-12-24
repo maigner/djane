@@ -252,7 +252,15 @@ impl Mapping {
         };
         let stored: Stored = toml::from_str(&text)
             .with_context(|| format!("the MIDI mapping file {} is not valid", file.display()))?;
-        let mut mapping = Mapping { entries: Vec::new(), pad_width_beats: stored.pad_width_beats };
+        // The width as it may stand in a hand-edited file: any number, or
+        // none at all ("nan" is a number to TOML).
+        let width = stored.pad_width_beats;
+        let pad_width_beats = if width.is_finite() {
+            width.clamp(PAD_WIDTH_BEATS.0, PAD_WIDTH_BEATS.1)
+        } else {
+            one()
+        };
+        let mut mapping = Mapping { entries: Vec::new(), pad_width_beats };
         for entry in stored.map {
             // An entry this version does not know is left out, not fatal.
             if let (Ok(source), Some(target)) = (entry.control.parse(), Target::from_key(&entry.does)) {
@@ -292,6 +300,10 @@ struct Stored {
     #[serde(default)]
     map: Vec<StoredEntry>,
 }
+
+/// The narrowest and the widest the pad can be set when scratching, in
+/// beats of track across its width.
+pub const PAD_WIDTH_BEATS: (f64, f64) = (0.25, 8.0);
 
 fn one() -> f64 {
     1.0
@@ -390,5 +402,11 @@ mod tests {
         assert_eq!(loaded.pad_width_beats, 1.0);
         std::fs::write(&file, "map = 3").unwrap();
         assert!(Mapping::load(&file).is_err());
+
+        // A pad width as a hand-edited file may hold it.
+        for (written, read) in [("nan", 1.0), ("inf", 1.0), ("-2", 0.25), ("0", 0.25), ("100", 8.0), ("2", 2.0)] {
+            std::fs::write(&file, format!("pad_width_beats = {written}\n")).unwrap();
+            assert_eq!(Mapping::load(&file).unwrap().pad_width_beats, read, "{written}");
+        }
     }
 }

@@ -82,6 +82,11 @@ fn fraction(value: u8) -> f32 {
 }
 
 impl Pad {
+    /// Whether a finger holds a record.
+    pub fn is_held(&self) -> bool {
+        self.scratch.is_some()
+    }
+
     /// The mode has changed, or the pad has gone away: a record held by a
     /// finger is let go.
     pub fn let_go(&mut self) -> PadOutput {
@@ -129,11 +134,11 @@ impl Pad {
                     let grabbed_x = *scratch.grabbed_x.get_or_insert(value);
                     let across = (value as f64 - grabbed_x as f64) / 127.0;
                     let width = setup.width_s[scratch.deck.index()];
-                    out.commands.push(Command::ScratchMove {
-                        deck: scratch.deck,
-                        at_s,
-                        position_s: scratch.grabbed_position_s + across * width,
-                    });
+                    let position_s = scratch.grabbed_position_s + across * width;
+                    // A width that is no number moves the record nowhere.
+                    if position_s.is_finite() {
+                        out.commands.push(Command::ScratchMove { deck: scratch.deck, at_s, position_s });
+                    }
                 }
             }
         }

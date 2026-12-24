@@ -259,7 +259,7 @@ fn the_sampler_gets_even_ticks_and_start_on_the_one() {
     clock.start_on_one();
     wait_until("Start to be sent again", || times_of(&received, 0xFA).len() == 2);
     drop(clock);
-    assert_eq!(times_of(&received, 0xFC).len(), 2, "Stop on the way out");
+    wait_until("Stop on the way out", || times_of(&received, 0xFC).len() == 2);
     drop(port);
 }
 
@@ -280,6 +280,8 @@ fn outputs_are_opened_when_they_turn_up_and_closed_when_they_go() {
     clock.refresh_ports();
     assert!(clock.open_ports().is_empty());
     assert!(clock.error.is_none());
+    assert!(!clock.start_on_one(), "there is nowhere to send a Start to");
+    assert_eq!(clock.status().transport, Transport::Stopped);
 
     // It turns up: opened at the next look, and ticks arrive.
     let Some((port, received)) = sampler(&name) else {
@@ -308,9 +310,16 @@ fn outputs_are_opened_when_they_turn_up_and_closed_when_they_go() {
         clock.refresh_ports();
         clock.open_ports() == [name.clone()]
     });
+    // Its sampler is running at that moment: it is stopped first, not
+    // left standing in play.
+    wait_until("the clock to find the tempo", || clock.status().bpm.is_some());
+    assert!(clock.start_on_one());
+    wait_until("Start to be sent", || !times_of(&received, 0xFA).is_empty());
     clock.set_ports(Vec::new());
     assert!(clock.refresh_ports());
     assert!(clock.open_ports().is_empty());
+    wait_until("Stop to arrive", || !times_of(&received, 0xFC).is_empty());
+    wait_until("the clock to say it is stopped", || clock.status().transport == Transport::Stopped);
     std::thread::sleep(Duration::from_millis(50));
     let so_far = received.lock().unwrap().len();
     std::thread::sleep(Duration::from_millis(200));

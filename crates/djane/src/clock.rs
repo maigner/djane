@@ -11,13 +11,21 @@ use eframe::egui::{self, RichText};
 
 /// How often to look for MIDI outputs that were plugged in or pulled out.
 const LOOK_FOR_PORTS_EVERY: Duration = Duration::from_secs(1);
+/// Changed settings are written to their file once they have stood this
+/// long: not on every step of a value being dragged.
+const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 pub struct ClockUi {
     out: ClockOut,
     file: PathBuf,
     settings: ClockSettings,
-    /// The settings the clock has and the file holds.
+    /// The settings the clock has.
     applied: ClockSettings,
+    /// Since when the file no longer holds the settings.
+    unsaved_since: Option<Instant>,
+    /// The settings file is there but could not be read: it is set aside
+    /// before settings are written in its place.
+    file_unreadable: bool,
     looked_at: Option<Instant>,
     /// A problem with the settings file.
     file_error: Option<String>,
@@ -38,6 +46,8 @@ impl ClockUi {
             file,
             applied: settings.clone(),
             settings,
+            unsaved_since: None,
+            file_unreadable: file_error.is_some(),
             looked_at: None,
             file_error,
         };
@@ -56,17 +66,35 @@ impl ClockUi {
             self.look_for_ports();
         }
         if self.settings != self.applied {
-            self.out.set_ports(self.settings.ports.clone());
+            // To the clock at once; to the file when it has stood a while.
             self.out.set_master(self.settings.master_choice());
             self.out.set_offset_ms(self.settings.offset_ms);
-            self.out.refresh_ports();
+            if self.settings.ports != self.applied.ports {
+                self.out.set_ports(self.settings.ports.clone());
+                self.out.refresh_ports();
+            }
             self.applied = self.settings.clone();
-            self.file_error = self.settings.save(&self.file).err().map(|e| format!("{e:#}"));
+            self.unsaved_since = Some(Instant::now());
+        }
+        if self.unsaved_since.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
+            self.save_now();
         }
     }
 
-    /// The app is closing: stop the sampler if it was started.
+    fn save_now(&mut self) {
+        if self.unsaved_since.take().is_none() {
+            return;
+        }
+        if std::mem::take(&mut self.file_unreadable) {
+            djane_files::set_aside(&self.file);
+        }
+        self.file_error = self.settings.save(&self.file).err().map(|e| format!("{e:#}"));
+    }
+
+    /// The app is closing: keep what was changed last, and stop the
+    /// sampler if it was started.
     pub fn shut_down(&mut self) {
+        self.save_now();
         self.out.shut_down();
     }
 

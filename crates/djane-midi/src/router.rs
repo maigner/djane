@@ -59,6 +59,8 @@ impl Decks for Shared {
 pub struct Router {
     pad: Pad,
     pad_mode: PadMode,
+    /// The control whose touch holds the record, while one does.
+    touched_by: Option<Source>,
     /// The last value seen from each controller, to tell a button's press
     /// from its being held.
     last_value: [u8; 128],
@@ -66,7 +68,7 @@ pub struct Router {
 
 impl Default for Router {
     fn default() -> Self {
-        Router { pad: Pad::default(), pad_mode: PadMode::Fade, last_value: [0; 128] }
+        Router { pad: Pad::default(), pad_mode: PadMode::Fade, touched_by: None, last_value: [0; 128] }
     }
 }
 
@@ -74,7 +76,13 @@ impl Router {
     /// The controller has gone (unplugged, perhaps with a finger on the
     /// pad): a record it was holding is let go.
     pub fn release(&mut self) -> Output {
+        self.touched_by = None;
         Output { commands: self.pad.let_go().commands, events: Vec::new() }
+    }
+
+    /// Whether a finger on the pad holds a record.
+    pub fn holds_a_record(&self) -> bool {
+        self.pad.is_held()
     }
 
     /// Take in one message that arrived at `at_s` on the controller's clock.
@@ -91,6 +99,17 @@ impl Router {
         if setup.pad.mode != self.pad_mode {
             self.pad_mode = setup.pad.mode;
             out.commands.extend(self.pad.let_go().commands);
+        }
+
+        // So does learning, and the touch no longer being the pad's touch
+        // (the mapping was changed under the finger): the lift of the
+        // finger would not be taken for one, and the record stay held.
+        if self.pad.is_held()
+            && (setup.learning
+                || self.touched_by.is_some_and(|s| setup.mapping.target_of(s) != Some(Target::PadTouch)))
+        {
+            out.commands.extend(self.pad.let_go().commands);
+            self.touched_by = None;
         }
 
         let source = Source::of(&message);
@@ -117,10 +136,26 @@ impl Router {
         };
 
         let position = |deck: DeckId| decks.position_s(deck);
+        // A place on the pad or the crossfader comes from a knob or
+        // slider. A key has no place: its going down would be "all the
+        // way" and its coming up "none", and is left out.
+        let is_control = matches!(message, Message::Control { .. });
         let pad = match target {
-            Target::PadTouch => Some(self.pad.touch(value >= 64, at_s, &setup.pad, &position)),
-            Target::PadX => Some(self.pad.x(value, at_s, &setup.pad)),
-            Target::PadY => Some(self.pad.y(value, &setup.pad)),
+            Target::PadTouch => {
+                // A slider is down in its upper half; a key when pressed,
+                // however softly.
+                let down = match message {
+                    Message::Control { value, .. } => value >= 64,
+                    Message::NoteOn { .. } => true,
+                    Message::NoteOff { .. } => false,
+                };
+                let touch = self.pad.touch(down, at_s, &setup.pad, &position);
+                self.touched_by = self.pad.is_held().then_some(source);
+                Some(touch)
+            }
+            Target::PadX if is_control => Some(self.pad.x(value, at_s, &setup.pad)),
+            Target::PadY if is_control => Some(self.pad.y(value, &setup.pad)),
+            Target::PadX | Target::PadY => return out,
             _ => None,
         };
         if let Some(pad) = pad {
@@ -131,6 +166,12 @@ impl Router {
 
         let fraction = value.min(127) as f32 / 127.0;
         if target == Target::Crossfader {
+            if !is_control {
+                return out;
+            }
+            // 0..=127 has no step in the middle; 64 is taken for it, so
+            // that a crossfader at rest there sits at the centre exactly.
+            let fraction = if value == 64 { 0.5 } else { fraction };
             // Straight to the engine: a crossfader has to be quick.
             out.commands.push(Command::SetCrossfader(fraction));
             out.events.push(Event::Crossfader(fraction));
@@ -249,6 +290,69 @@ mod tests {
         router.handle(1.0, cc(92, 127), &setup, &Loaded);
         assert!(matches!(router.release().commands[..], [Command::ScratchEnd { deck: A }]));
         assert!(router.release().is_empty(), "only once");
+    }
+
+    #[test]
+    fn learning_or_a_new_mapping_under_the_finger_lets_the_record_go() {
+        let (mut router, mut setup) = (Router::default(), setup(PadMode::Scratch(A)));
+        router.handle(1.0, cc(92, 127), &setup, &Loaded);
+        assert!(router.holds_a_record());
+        // Learn is switched on with the finger down. Its lifting names the
+        // control and is not a lift: the record must be let go before.
+        setup.learning = true;
+        let out = router.handle(1.5, cc(92, 0), &setup, &Loaded);
+        assert!(matches!(out.commands[..], [Command::ScratchEnd { deck: A }]));
+        assert_eq!(out.events, [Event::Learned(Source::Control(92))]);
+        assert!(!router.holds_a_record());
+
+        // The pad's touch is given to another control with the finger down.
+        setup.learning = false;
+        router.handle(2.0, cc(92, 127), &setup, &Loaded);
+        setup.mapping.assign(Target::PadTouch, Source::Control(50));
+        let out = router.handle(2.5, cc(12, 30), &setup, &Loaded);
+        assert!(matches!(out.commands[..], [Command::ScratchEnd { deck: A }]));
+    }
+
+    #[test]
+    fn keys_given_to_the_pad_or_the_crossfader_do_no_harm() {
+        let (mut router, mut setup) = (Router::default(), setup(PadMode::Scratch(A)));
+        let key = |note: u8, velocity: u8| Message::NoteOn { channel: 1, note, velocity };
+        let up = |note: u8| Message::NoteOff { channel: 1, note };
+        // The touch on a key: down when pressed, however softly.
+        setup.mapping.assign(Target::PadTouch, Source::Note(60));
+        let out = router.handle(1.0, key(60, 20), &setup, &Loaded);
+        assert!(matches!(out.commands[..], [Command::ScratchStart { deck: A, .. }]));
+        let out = router.handle(1.2, up(60), &setup, &Loaded);
+        assert!(matches!(out.commands[..], [Command::ScratchEnd { deck: A }]));
+        // A place cannot come from a key: it would throw the crossfader to
+        // one end on the press and to the other on the release.
+        setup.mapping.assign(Target::Crossfader, Source::Note(61));
+        setup.mapping.assign(Target::PadY, Source::Note(62));
+        for message in [key(61, 100), up(61), key(62, 100), up(62)] {
+            assert!(router.handle(2.0, message, &setup, &Loaded).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_middle_step_of_a_crossfader_is_the_middle() {
+        let (mut router, setup) = (Router::default(), setup(PadMode::Fade));
+        let at = |router: &mut Router, value: u8| match router.handle(1.0, cc(1, value), &setup, &Loaded).commands[..] {
+            [Command::SetCrossfader(position)] => position,
+            _ => panic!("no crossfader command"),
+        };
+        assert_eq!(at(&mut router, 64), 0.5);
+        assert!(at(&mut router, 63) < 0.5 && at(&mut router, 65) > 0.5);
+        assert_eq!((at(&mut router, 0), at(&mut router, 127)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_pad_width_that_is_no_number_moves_nothing() {
+        let mut router = Router::default();
+        let mut setup = setup(PadMode::Scratch(A));
+        setup.pad.width_s = [f64::NAN, f64::INFINITY];
+        router.handle(1.0, cc(92, 127), &setup, &Loaded);
+        router.handle(1.01, cc(12, 64), &setup, &Loaded);
+        assert!(router.handle(1.02, cc(12, 100), &setup, &Loaded).commands.is_empty());
     }
 
     #[test]
