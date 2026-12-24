@@ -11,6 +11,7 @@ use djane_analysis::decode::decode_file;
 use djane_analysis::sidecar::{Sidecar, Source, Store};
 use djane_library::meta::{file_stem, tagged_tempo_and_key};
 use djane_library::scan::find_audio_files;
+use djane_library::settings::Paths;
 
 #[derive(Args)]
 pub struct AnalyzeArgs {
@@ -31,6 +32,11 @@ pub struct AnalyzeArgs {
     /// Stop after this many files
     #[arg(long)]
     limit: Option<usize>,
+
+    /// The app's data folder, if it is run with one (its --data-dir):
+    /// sidecars of tracks in read-only folders are kept there
+    #[arg(long, value_name = "FOLDER")]
+    data_dir: Option<PathBuf>,
 }
 
 pub fn run(args: AnalyzeArgs) -> Result<()> {
@@ -51,7 +57,15 @@ pub fn run(args: AnalyzeArgs) -> Result<()> {
         bail!("no audio files found");
     }
 
-    let store = Store::default();
+    // The same places the app keeps sidecars in: next to the track, or,
+    // for a folder that cannot be written to, its own folder for them.
+    // (Without that the tool would not see what the app has measured and
+    // corrected there, and have nowhere to put its own results.)
+    let paths = match &args.data_dir {
+        Some(dir) => Some(Paths::all_in(dir)),
+        None => Paths::standard().ok(),
+    };
+    let store = Store { fallback_dir: paths.map(|p| p.sidecar_fallback_dir()) };
     println!(
         "{:>7} {:>4} {:>7}  {:<4} {:<9} {:>4}  {:>6} {:>5}  {:<12} track",
         "BPM", "sure", "ONE at", "key", "", "sure", "gain", "took", "tags say"

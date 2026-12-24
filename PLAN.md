@@ -20,7 +20,10 @@ and tested against a pretend sampler; its checks with the sampler and a MIDI
 cable are open. Milestone 9 (live-ready) is built: settings, device-loss
 recovery, keys, the app bundle, and a Linux build that passes its tests; its
 checks at the hardware, and on a Linux machine with sound, are open. That is
-every milestone built. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
+every milestone built. On 24 December the whole app was gone through for
+faults; what was found is fixed (section 11, "The audit of 24 December"),
+and what that leaves to be checked by hand is listed there. The checklists
+are in section 11. Items marked **VERIFY** are assumptions about hardware
 that those checks settle before anything is built on them.
 
 ---
@@ -121,6 +124,7 @@ djane/
     djane-audio/          audio devices: find an output, run the engine on it
     djane-midi/           MIDI input, mapping + learn, the pad's modes; MIDI clock generator (milestone 8)
     djane-library/        folder scan, tag reading, search index, playlists, settings
+    djane-files/          writing the app's small files whole or not at all
     djane/                the app: egui UI, config, wiring  (binary)
     djane-cli/            `devices`, `tone`, `play`, `mix`, `midi-monitor`, `analyze`,
                           `clock-test`; not built: `sidecars`  (binary)
@@ -176,6 +180,11 @@ sound and switches between them with a short crossfade (about 10 ms):
   advances by `rate`. At `rate = 1.0` with matching sample rates, samples are
   copied unchanged; otherwise 4-point Hermite interpolation. Pitch moves with
   speed, like vinyl. No latency. This path handles scratch and reverse.
+  "Copied unchanged" needs the playhead on a whole sample, so a jump (seek,
+  sync, back from a scratch) lands on one when the deck plays at the track's
+  own rate, and a deck left between two samples by a hand or a nudge is eased
+  onto them within 23 ms. Between two samples every sample is worked out from
+  its neighbours, at the cost of treble: 3.5 dB at 15 kHz half-way between.
 - **Key-lock path.** The track is fed through a time-stretcher that changes tempo
   and leaves pitch alone.
 
@@ -425,6 +434,11 @@ As built in milestone 9:
   in the file are named in the settings window; the lines that are right still
   work. The settings window lists the keys in force.
 - A key held down acts once.
+- With the cursor in a text field, a shortcut of one's own on a key that types
+  (Space, a letter) is left to the field.
+- ⌘Q and the window's close button ask first while a deck is playing. (The menu
+  bar's own Quit would end the app at once; the standard menu is switched off
+  for that, and ⌘Q and ⌘M are taken by the app.)
 
 ---
 
@@ -545,7 +559,13 @@ dot hides it in Finder and in Linux file managers:
 - A sidecar that lacks a section gets only that section computed and added, so a
   later analysis feature does not force a full re-analysis of the library.
 - If the music folder is read-only, sidecars go to the app's cache folder, under
-  a name made from the track's path.
+  a name made from the track's path. Where a track has one in both places, the
+  one written last counts, and the next one written beside the track removes
+  the other.
+- A sidecar written by a later version of djane (a higher `version`) is left as
+  it is: this version cannot read it, so it measures the track afresh each time
+  it is loaded and writes nothing. Sections this version does not know are
+  written back untouched.
 - Waveform peaks are computed when a track is loaded (it takes a fraction of a
   second) and are not stored.
 - Because the sidecar is hidden, moving or renaming a single MP3 by hand leaves it
@@ -642,10 +662,17 @@ beat grid and its current speed, which is exact and has no detection lag.
   is opened when it turns up, and closed when it goes.
 - **The followed deck** ("Follow" in the same window): Auto, deck A or deck B.
   Auto is the playing deck the crossfader favours; with one deck playing, that
-  one; dead centre stays with the deck being followed. A deck counts only while
+  one. With both playing it goes over to the other deck only when the
+  crossfader is clearly on its side (below 0.45 for A, above 0.55 for B), so a
+  controller's crossfader resting at the middle, flickering by a step, does not
+  send the clock back and forth. A deck counts only while
   it plays under its motor and has a beat grid. When another deck becomes the
-  one followed, the tempo glides to its tempo (time constant 0.15 s) instead of
-  jumping.
+  one followed, or the same deck comes back at another tempo (another track),
+  the tempo glides to it (time constant 0.15 s) instead of jumping.
+- **Taking the sampler off the clock**: unticking its output while it runs
+  sends it Stop first. "Start on ONE" does nothing while no output is open.
+  With no output open the clock's thread only keeps count; it is awake ahead
+  of each tick only when there is somebody to send it to.
 - **With no deck to follow** (paused, in a hand, no grid) the clock carries on
   at the tempo it had, so the sampler does not stutter. Before any deck has
   played, there is no clock. (Not built: an option to stop the clock when the
@@ -748,8 +775,12 @@ As built in milestone 9. The settings folder holds `settings.toml`, `midi.toml`
 (section 5), `clock.toml` (section 9) and `keys.toml` (section 5).
 
 `settings.toml` is written by the app and can be edited by hand; values out of
-range are brought into range, and a file that cannot be read at all is reported
-and left alone:
+range are brought into range, a value that makes no sense (`buffer_frames =
+-1`) is named in the library panel and keeps its default while the rest of the
+file counts, and a file that cannot be read at all is reported and, before the
+first change is written in its place, kept as `settings.toml.bad`. The same
+goes for a playlist file, `midi.toml` and `clock.toml`. All of them are written
+by way of a temporary file and are on the disk before the old file goes:
 
 ```toml
 music_folder = "/Users/you/Music"
@@ -1333,7 +1364,74 @@ Open, for you:
       pkg-config libasound2-dev libclang-dev build-essential`, `cargo run
       --release -p djane`, and the M4's four outputs with "Master 1/2 + cue 3/4".
 
+### The audit of 24 December
+
+The whole app was read for faults, and the ones found were fixed. What changed
+for the person playing:
+
+- **Hold stays on.** The pitch control rounded a speed set by SYNC to its two
+  decimals and sent that back as if the user had moved it, which ends a hold
+  and puts SYNC slightly off. It shows with two tracks of different tempo;
+  two of the same tempo, or a pair whose matched speed happens to be a whole
+  hundredth of a per cent, pass.
+- **A playing deck takes no track.** Loading stops a deck, so the Load buttons
+  are off while it plays, and a double-click, key, controller button or
+  dropped file is turned away with a word on the deck. A track that was asked
+  for earlier and comes out of decoding later no longer replaces what was put
+  on the deck after it.
+- **Quitting asks first** while a deck plays (section 5).
+- **File dialogs do not hold up the window**: controller buttons, a lost audio
+  device and the next track of a playlist are attended to while one is open.
+- **Two fingers in a window lying over a waveform** scroll that window and do
+  not scratch the deck underneath.
+- **The grid's ◀** no longer puts the bars off by a beat when it moves the
+  first beat to before the start of the track.
+- **Bad files do less harm**: a tempo of 0 in a sidecar could hold up the
+  audio for good on SYNC; a value that is no number (a pad width of `nan` in
+  `midi.toml`) could silence a deck until the next start; a music folder that
+  is not there emptied the library's index. See also sections 7 and 10.
+- **Playlists**: "Undo" in the File menu brings back a list that was cleared,
+  replaced, sorted or had an entry removed. Lists that are not UTF-8 open.
+- **Analysis can be paused** from the top bar while tracks are waiting.
+- **A device asked for by part of its name** (`--device motu`) is found again
+  after it was unplugged.
+
+Not changed, and worth knowing: buttons on a controller other than the pad
+and the crossfader are acted on once per frame of the window; a deck's
+half-beat shift and ÷2 go by the tempo of the longest stretch in a track whose
+tempo changes; the command-line tool has its own small device layer next to
+the app's.
+
+To check by hand:
+
+- [ ] Hold, with two tracks of different tempo: the button stays lit, the held
+      deck follows the other's pitch control, and moving its own ends the hold.
+- [ ] SYNC, same pair: in step after five minutes, not only after one.
+- [ ] ⌘Q and the red button while a deck plays: the question comes, "Keep
+      playing" keeps playing, "Quit" quits. With both decks stopped: quits at
+      once. Is anything missed from the menu bar's menu (it is gone)?
+- [ ] "Load…" on a deck, "Folder…", and a playlist's "Open…" and "Save a copy
+      as…": the dialog comes up, the waveforms keep moving behind it, and what
+      is chosen is taken.
+- [ ] A double-click in the playlist of a playing deck: turned away, with
+      "Playing: stop the deck…" on the deck, and the playlist's marker stays.
+- [ ] Two fingers on the trackpad over the settings window where it covers a
+      waveform: the deck does not move.
+- [ ] By ear, on a track with bright cymbals: after a click in the overview the
+      top end is as it was before.
+- [ ] `djane --device motu`, pull the M4's cable, plug it in again: the sound
+      is back within a second or two.
+- [ ] With the KP3 and the sampler: unticking the clock's output while the
+      sampler runs stops it; a finger on the pad while "Learn" is clicked lets
+      the record go.
+- [ ] On Linux: `cargo build --release -p djane --features realtime` (needs
+      `libdbus-1-dev`), and whether the sound holds on a busy machine.
+
 ### Testing
+
+- `scripts/check.sh` runs what should hold before a change is kept: no
+  warnings, all tests, and the release build and the build with pictures,
+  which an ordinary build does not try.
 
 - Engine: rendered offline in unit tests — unity-speed playback with flat EQ is
   bit-exact, EQ band response and kill depth, crossfader curves, scratch follower,
@@ -1368,7 +1466,7 @@ Open, for you:
 | Automatic ONE is wrong | Treated as a guess; one key press fixes it permanently |
 | MIDI clock jitter | Measured through a virtual port: 0.14 ms at worst, also on a busy machine. Through the M4 still to be measured, with OS-scheduled sending as the fallback |
 | Scratch feels coarse over 7-bit MIDI | Damped follower; pad-width setting trades range for resolution |
-| Background analysis steals CPU during a set | Low priority, capped threads, "pause analysis" switch |
+| Background analysis steals CPU during a set | Low priority, one track at a time, and a Pause button in the top bar while tracks are waiting |
 | Memory with long tracks (a 60-min mix is about 1.2 GB decoded) | Store such tracks as 16-bit, or refuse scratch beyond a length limit and stream instead |
 
 ---

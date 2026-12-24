@@ -12,17 +12,24 @@ set -eu
 
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-app=target/bundle/djane.app
+# Where cargo puts what it builds: "target" here unless it has been told
+# otherwise (CARGO_TARGET_DIR, or a setting of cargo's), in which case a
+# target/release of an earlier day must not be bundled in its place.
+target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+[ -n "$target" ] || { echo "cannot tell where cargo builds to" >&2; exit 1; }
+app=$target/bundle/djane.app
+# The oldest macOS the app is built to run on; Info.plist below says the same.
+export MACOSX_DEPLOYMENT_TARGET=11.0
 
 echo "Building djane $version (release)…"
 cargo build --release -p djane
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/djane "$app/Contents/MacOS/djane"
+cp "$target/release/djane" "$app/Contents/MacOS/djane"
 
 # The icon, in the sizes macOS asks for, from the one drawing.
-iconset=target/bundle/djane.iconset
+iconset=$target/bundle/djane.iconset
 rm -rf "$iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
@@ -57,7 +64,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>NSHighResolutionCapable</key>
@@ -68,11 +75,17 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$app" >/dev/null 2>&1 || echo "Note: could not sign the bundle; it will still run on this Mac."
+# What codesign has to say is shown: a bundle that is not signed is turned
+# away by another Mac, and by this one after a copy over the network.
+codesign --force --sign - "$app" || echo "Note: could not sign the bundle; it will still run on this Mac."
 echo "Built $app"
 
 if [ "${1:-}" = "--install" ]; then
+    # The new one is in place whole before the old one goes: a copy that
+    # fails does not leave /Applications without the app.
+    rm -rf /Applications/djane.app.new
+    cp -R "$app" /Applications/djane.app.new
     rm -rf /Applications/djane.app
-    cp -R "$app" /Applications/djane.app
+    mv /Applications/djane.app.new /Applications/djane.app
     echo "Installed /Applications/djane.app"
 fi

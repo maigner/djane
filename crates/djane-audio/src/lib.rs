@@ -303,7 +303,9 @@ where
         move |err| {
             if matches!(err.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::DeviceChanged) {
                 for_errors.device_gone.store(true, Ordering::Relaxed);
-            } else {
+            } else if !matches!(err.kind(), ErrorKind::RealtimeDenied) {
+                // (Real-time priority that was asked for and not given is
+                // worth the line below, but it is not a dropout.)
                 for_errors.errors.fetch_add(1, Ordering::Relaxed);
             }
             eprintln!("audio stream: {err}");

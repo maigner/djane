@@ -57,6 +57,12 @@ impl Paths {
         self.config_dir.join("midi.toml")
     }
 
+    /// Where the sidecars of tracks go whose own folder cannot be written
+    /// to. The app and the command-line tool both look there.
+    pub fn sidecar_fallback_dir(&self) -> PathBuf {
+        self.cache_dir.join("sidecars")
+    }
+
     pub fn library_index(&self) -> PathBuf {
         self.cache_dir.join("library-index.json")
     }

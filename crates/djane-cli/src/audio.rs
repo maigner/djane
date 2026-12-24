@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{
+    ErrorKind,
     BufferSize, Device, FromSample, I24, SampleFormat, SizedSample, StreamConfig,
     SupportedStreamConfig,
 };
@@ -62,6 +63,9 @@ pub fn run(
     while !shared.finished.load(Ordering::Relaxed) {
         on_tick();
         std::thread::sleep(Duration::from_millis(20));
+        if shared.gone.load(Ordering::Relaxed) {
+            bail!("\"{}\" has gone", device_name(device));
+        }
         if shared.max_frames.load(Ordering::Relaxed) == 0
             && started.elapsed() > Duration::from_secs(3)
         {
@@ -82,6 +86,9 @@ pub fn run(
 #[derive(Default)]
 struct Shared {
     finished: AtomicBool,
+    /// The device was unplugged, or the system moved the stream away from
+    /// it: nothing more will be asked for, and waiting would be for ever.
+    gone: AtomicBool,
     max_frames: AtomicU32,
     errors: AtomicU32,
 }
@@ -111,6 +118,9 @@ where
             }
         },
         move |err| {
+            if matches!(err.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::DeviceChanged) {
+                for_errors.gone.store(true, Ordering::Relaxed);
+            }
             for_errors.errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("audio stream: {err}");
         },

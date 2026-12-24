@@ -80,7 +80,7 @@ pub fn monitor(filter: Option<&str>, secs: Option<f64>, show_realtime: bool) -> 
                             stats.lock().unwrap().active_sensing += 1;
                         }
                         _ => {
-                            let secs = (stamp_us - t0) as f64 / 1e6;
+                            let secs = stamp_us.saturating_sub(t0) as f64 / 1e6;
                             println!("{secs:9.3}s  {label}:  {}", describe(message));
                         }
                     }
@@ -104,7 +104,7 @@ pub fn monitor(filter: Option<&str>, secs: Option<f64>, show_realtime: bool) -> 
 
     let stats = stats.lock().unwrap();
     if stats.ticks > 1 {
-        let span_s = (stats.last_us - stats.first_us) as f64 / 1e6;
+        let span_s = stats.last_us.saturating_sub(stats.first_us).max(1) as f64 / 1e6;
         let bpm = (stats.ticks - 1) as f64 / 24.0 / span_s * 60.0;
         println!("clock: {} ticks, about {bpm:.1} BPM", stats.ticks);
     }

@@ -26,6 +26,8 @@ toml = "1.2.3"
 winit = { version = "0.30.13", default-features = false }
 
 [features]
+# See djane-audio: real-time priority for the audio callback on Linux.
+realtime = ["djane-audio/realtime"]
 # For pictures of the window, to check its layout. Running with
 # EFRAME_SCREENSHOT_TO=<file.png> saves the window's second frame and exits
 # (eframe's own hook, OpenGL renderer only); DJANE_SHOT_TO=<file.png> saves a

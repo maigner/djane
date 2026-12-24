@@ -8,3 +8,10 @@ publish.workspace = true
 anyhow = "1.0.105"
 cpal = "0.18.2"
 djane-engine = { version = "0.1.0", path = "../djane-engine" }
+
+[features]
+# Linux: have the system run the audio callback at real-time priority
+# (asked of rtkit, over D-Bus). Without it the callback is an ordinary
+# thread there, and a busy machine can make the sound drop out. Building
+# with it needs libdbus-1-dev. macOS runs the callback in real time anyway.
+realtime = ["cpal/realtime-dbus"]

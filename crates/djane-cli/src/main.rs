@@ -78,16 +78,37 @@ struct ToneArgs {
     walk: bool,
 
     /// Tone frequency in Hz
-    #[arg(long, default_value_t = 440.0)]
+    #[arg(long, default_value_t = 440.0, value_parser = positive)]
     freq: f64,
 
     /// Length in seconds (per output with --walk)
-    #[arg(long, default_value_t = 2.0)]
+    #[arg(long, default_value_t = 2.0, value_parser = positive)]
     secs: f64,
 
     /// Level in dB relative to full scale (0 or below)
-    #[arg(long, default_value_t = -12.0, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = -12.0, allow_negative_numbers = true, value_parser = level)]
     level_db: f32,
+}
+
+/// A number given on the command line that has to be one: "nan" and "inf"
+/// are numbers to the parser, and would be played as noise or for ever.
+fn number(text: &str) -> Result<f64, String> {
+    match text.trim().replace(',', ".").parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(value),
+        _ => Err(format!("\"{text}\" is not a number")),
+    }
+}
+
+fn positive(text: &str) -> Result<f64, String> {
+    number(text).and_then(|v| if v > 0.0 { Ok(v) } else { Err("must be more than 0".into()) })
+}
+
+fn not_negative(text: &str) -> Result<f64, String> {
+    number(text).and_then(|v| if v >= 0.0 { Ok(v) } else { Err("must not be negative".into()) })
+}
+
+fn level(text: &str) -> Result<f32, String> {
+    number(text).map(|v| v as f32)
 }
 
 #[derive(Args)]
@@ -103,15 +124,15 @@ struct PlayArgs {
     out: Outputs,
 
     /// Where to start, in seconds
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = not_negative)]
     start: f64,
 
     /// How long to play, in seconds. Default: to the end
-    #[arg(long)]
+    #[arg(long, value_parser = positive)]
     secs: Option<f64>,
 
     /// Level change in dB (0 or below)
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = level)]
     level_db: f32,
 }
 
@@ -122,7 +143,7 @@ struct MidiMonitorArgs {
     port: Option<String>,
 
     /// Stop after this many seconds. Default: run until Enter is pressed
-    #[arg(long)]
+    #[arg(long, value_parser = positive)]
     secs: Option<f64>,
 
     /// Also print clock ticks and active-sensing messages
@@ -428,6 +449,29 @@ mod tests {
         assert_eq!(Outputs::Single(3).channels(), [2]);
         assert_eq!(Outputs::Single(3).channels_needed(), 3);
         assert_eq!(Outputs::Pair(3).to_string(), "3/4");
+    }
+
+    #[test]
+    fn arguments_that_are_not_numbers_are_turned_away() {
+        let parses = |args: &[&str]| Cli::try_parse_from([&["djane-cli"], args].concat()).is_ok();
+        assert!(parses(&["tone", "--secs", "1.5", "--freq", "1000", "--level-db", "-20"]));
+        assert!(parses(&["midi-monitor", "--secs", "3"]));
+        // "nan" and "inf" are numbers to the parser: a tone of that length
+        // never ends, one at that level is noise at full scale.
+        for bad in ["nan", "inf", "-inf", "0", "-1", "soon"] {
+            assert!(!parses(&["tone", "--secs", bad]), "tone --secs {bad}");
+            assert!(!parses(&["tone", "--freq", bad]), "tone --freq {bad}");
+            assert!(!parses(&["midi-monitor", "--secs", bad]), "midi-monitor --secs {bad}");
+            assert!(!parses(&["mix", "a.mp3", "b.mp3", "--secs", bad]), "mix --secs {bad}");
+            assert!(!parses(&["play", "a.mp3", "--secs", bad]), "play --secs {bad}");
+        }
+        for bad in ["nan", "inf", "-inf", "loud"] {
+            assert!(!parses(&["tone", "--level-db", bad]), "tone --level-db {bad}");
+            assert!(!parses(&["play", "a.mp3", "--level-db", bad]), "play --level-db {bad}");
+            assert!(!parses(&["play", "a.mp3", "--start", bad]), "play --start {bad}");
+        }
+        assert!(!parses(&["play", "a.mp3", "--start", "-1"]));
+        assert!(parses(&["play", "a.mp3", "--start", "0", "--level-db", "-3"]));
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub struct MixArgs {
     output: OutputArgs,
 
     /// How long to run, in seconds
-    #[arg(long, default_value_t = 20.0)]
+    #[arg(long, default_value_t = 20.0, value_parser = crate::positive)]
     secs: f64,
 
     /// Which bus goes to which outputs

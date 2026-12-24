@@ -14,3 +14,7 @@ djane-engine = { version = "0.1.0", path = "../djane-engine" }
 djane-library = { version = "0.1.0", path = "../djane-library" }
 djane-midi = { version = "0.1.0", path = "../djane-midi" }
 midir = "0.11.2"
+
+[features]
+# See djane-audio: real-time priority for the audio callback on Linux.
+realtime = ["djane-audio/realtime"]

@@ -252,7 +252,7 @@ impl App {
 
         // Sidecars go next to the tracks; this folder is for tracks whose
         // own folder cannot be written to.
-        let store = Store { fallback_dir: Some(options.paths.cache_dir.join("sidecars")) };
+        let store = Store { fallback_dir: Some(options.paths.sidecar_fallback_dir()) };
         let wake = ctx.clone();
         let analyser = Analyser::new(store, move || wake.request_repaint());
 
