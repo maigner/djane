@@ -50,6 +50,25 @@ pub fn fill_in(sidecar: &mut Sidecar, samples: &[f32], sample_rate: u32) -> bool
     changed
 }
 
+/// A track's sidecar as it stands after analysis.
+pub struct Analysis {
+    pub sidecar: Sidecar,
+    /// Why the sidecar could not be written, if it could not. The results
+    /// are good all the same; they are only not kept for the next time.
+    pub not_kept: Option<anyhow::Error>,
+}
+
+impl Analysis {
+    fn kept(sidecar: Sidecar) -> Analysis {
+        Analysis { sidecar, not_kept: None }
+    }
+
+    fn written(store: &Store, track: &Path, sidecar: Sidecar) -> Analysis {
+        let not_kept = store.write(track, &sidecar).err();
+        Analysis { sidecar, not_kept }
+    }
+}
+
 /// The sidecar for a decoded track: what is on disk, completed by analysis
 /// where needed, and written back if anything was added.
 pub fn sidecar_for(
@@ -57,7 +76,7 @@ pub fn sidecar_for(
     track: &Path,
     samples: &[f32],
     sample_rate: u32,
-) -> Result<Sidecar> {
+) -> Result<Analysis> {
     let duration_s = (samples.len() / 2) as f64 / sample_rate as f64;
     let mut sidecar = match store.read(track) {
         Some(sidecar) => sidecar,
@@ -65,25 +84,35 @@ pub fn sidecar_for(
     };
     sidecar.source.duration_s = duration_s;
     if fill_in(&mut sidecar, samples, sample_rate) {
-        store.write(track, &sidecar)?;
+        return Ok(Analysis::written(store, track, sidecar));
     }
-    Ok(sidecar)
+    Ok(Analysis::kept(sidecar))
 }
 
 /// Make sure a track file has a complete sidecar, decoding and analysing it
 /// only if something is missing. With `afresh`, results from earlier
-/// analysis are thrown away first; the user's corrections stay.
+/// analysis are thrown away first; the user's corrections stay. It is an
+/// error if the sidecar cannot be written; [`analyse`] hands the results
+/// over in that case, too.
 pub fn analyse_file(store: &Store, track: &Path, afresh: bool) -> Result<Sidecar> {
+    let analysis = analyse(store, track, afresh)?;
+    match analysis.not_kept {
+        Some(error) => Err(error),
+        None => Ok(analysis.sidecar),
+    }
+}
+
+/// As [`analyse_file`], but a sidecar that cannot be written does not cost
+/// the results: they are returned along with what went wrong.
+pub fn analyse(store: &Store, track: &Path, afresh: bool) -> Result<Analysis> {
     let existing = store.read(track).map(|mut sidecar| {
         if afresh {
             sidecar.clear_unedited();
         }
         sidecar
     });
-    if let Some(sidecar) = &existing
-        && sidecar.is_complete()
-    {
-        return Ok(sidecar.clone());
+    if let Some(sidecar) = existing.as_ref().filter(|s| s.is_complete()) {
+        return Ok(Analysis::kept(sidecar.clone()));
     }
 
     let decoded = decode_file(track)?;
@@ -102,10 +131,9 @@ pub fn analyse_file(store: &Store, track: &Path, afresh: bool) -> Result<Sidecar
         && let Some(newer) = store.read(track)
         && newer.is_complete()
     {
-        return Ok(newer);
+        return Ok(Analysis::kept(newer));
     }
-    store.write(track, &sidecar)?;
-    Ok(sidecar)
+    Ok(Analysis::written(store, track, sidecar))
 }
 
 /// The level change that brings a track to the common loudness.

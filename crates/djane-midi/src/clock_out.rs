@@ -58,11 +58,7 @@ impl ClockSettings {
 
     pub fn save(&self, file: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("cannot encode the clock settings")?;
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("cannot create folder {}", dir.display()))?;
-        }
-        std::fs::write(file, text).with_context(|| format!("cannot write {}", file.display()))
+        crate::map::write_settings(file, &text)
     }
 
     pub fn master_choice(&self) -> MasterChoice {

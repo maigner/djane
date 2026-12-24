@@ -5,16 +5,21 @@
 //! Where that folder cannot be written to, the sidecar goes to a fallback
 //! folder instead, under a name made from the track's path.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use djane_files::Sync;
 use serde::{Deserialize, Serialize};
 
 use crate::grid::{BarGrid, TempoMap};
 use crate::key::{Key, KeyInfo};
 
 pub const VERSION: u32 = 1;
+/// The tempi a grid may have, in BPM: what the user's corrections are
+/// kept within.
+const TEMPO_RANGE: std::ops::RangeInclusive<f64> = 20.0..=400.0;
 
 /// What the track file looked like when it was analysed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -82,6 +87,11 @@ pub struct Sidecar {
     /// Level change, in dB, that brings the track to the common loudness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain_db: Option<f32>,
+    /// Sections this version of djane does not know: kept as they are and
+    /// written back, so that an older djane does not strip from a sidecar
+    /// what a later one has added to it.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Sidecar {
@@ -94,6 +104,7 @@ impl Sidecar {
             grid: None,
             key: None,
             gain_db: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -147,8 +158,11 @@ impl Sidecar {
             tempo.bpm = tempo.map.bpm();
         }
         if let (Some(tempo), Some(grid)) = (&self.tempo, &mut self.grid) {
-            // The ONE stays on a beat whatever happened to the beats.
-            if let Some(beat) = tempo.map.nearest_beat(grid.one_s)
+            // The ONE stays on a beat whatever happened to the beats. If
+            // its beat is no longer part of the grid (moved to before the
+            // start of the track, say), a ONE whole bars from it stands in:
+            // the bars stay where they are in the music.
+            if let Some(beat) = tempo.map.one_within(grid.one_s, grid.beats_per_bar)
                 && let Some(time) = tempo.map.beat_time(beat)
             {
                 grid.one_s = time;
@@ -201,6 +215,9 @@ impl Sidecar {
         let Some(tempo) = &mut self.tempo else {
             return false;
         };
+        if !TEMPO_RANGE.contains(&(tempo.map.bpm() * 2.0)) {
+            return false;
+        }
         tempo.map.double();
         self.mark_grid_edited();
         true
@@ -211,6 +228,9 @@ impl Sidecar {
         let (Some(tempo), Some(grid)) = (&mut self.tempo, &self.grid) else {
             return false;
         };
+        if !TEMPO_RANGE.contains(&(tempo.map.bpm() / 2.0)) {
+            return false;
+        }
         // If the ONE is one of the beats that would go, drop the others.
         let one = tempo.map.nearest_beat(grid.one_s).unwrap_or(0);
         if one % 2 == 1 {
@@ -229,7 +249,7 @@ impl Sidecar {
     /// Replace the grid by a steady one at `bpm` with a beat, the ONE, at
     /// `one_s`: for tapped tempi, and for tracks analysis found no beat in.
     pub fn set_steady_tempo(&mut self, bpm: f64, one_s: f64) -> bool {
-        if !(20.0..=400.0).contains(&bpm) {
+        if !TEMPO_RANGE.contains(&bpm) {
             return false;
         }
         let map = TempoMap::steady(bpm, one_s, self.source.duration_s);
@@ -285,11 +305,21 @@ impl Store {
     /// returned, while the user's own corrections are kept: retagging a file
     /// changes its size without changing its music.
     pub fn read(&self, track: &Path) -> Option<Sidecar> {
-        let candidates = [Some(Store::beside(track)), self.in_fallback(track)];
-        let mut sidecar: Sidecar = candidates.into_iter().flatten().find_map(|file| {
-            let text = std::fs::read_to_string(file).ok()?;
-            serde_json::from_str(&text).ok()
-        })?;
+        // A track can have a sidecar in both places: one written next to
+        // it while its folder could be written to, and a later one in the
+        // fallback folder. The one written last counts; of two written at
+        // the same moment, the one next to the track.
+        let candidates = [self.in_fallback(track), Some(Store::beside(track))];
+        let (_, mut sidecar) = candidates
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                let text = std::fs::read_to_string(&file).ok()?;
+                let sidecar: Sidecar = serde_json::from_str(&text).ok()?;
+                let written = std::fs::metadata(&file).and_then(|info| info.modified()).ok();
+                Some((written, sidecar))
+            })
+            .max_by_key(|(written, _)| *written)?;
         if sidecar.version != VERSION {
             return None;
         }
@@ -307,28 +337,51 @@ impl Store {
     pub fn write(&self, track: &Path, sidecar: &Sidecar) -> Result<PathBuf> {
         let text = serde_json::to_string_pretty(sidecar).context("cannot encode the sidecar")?;
         let beside = Store::beside(track);
-        let first = match write_atomically(&beside, &text) {
-            Ok(()) => return Ok(beside),
+        let fallback = self.in_fallback(track);
+        // What a later version of djane has written, this one cannot read,
+        // and so must not replace: it may hold the user's corrections.
+        for file in [Some(&beside), fallback.as_ref()].into_iter().flatten() {
+            if is_from_a_later_version(file) {
+                bail!(
+                    "{} was written by a later version of djane and is left as it is",
+                    file.display()
+                );
+            }
+        }
+
+        // By way of a temporary file, so that a crash never leaves a
+        // half-written sidecar behind. Not waiting for the disk: sidecars
+        // are written while the music plays, also on a press timed to it.
+        // The track's folder is not made if it is gone, with its disk.
+        let first = match djane_files::write_atomically(&beside, text.as_bytes(), Sync::No) {
+            Ok(()) => {
+                // One sidecar per track: an older one elsewhere would only
+                // be in the way.
+                if let Some(fallback) = &fallback {
+                    let _ = std::fs::remove_file(fallback);
+                }
+                return Ok(beside);
+            }
             Err(e) => e,
         };
-        let Some(fallback) = self.in_fallback(track) else {
-            return Err(first);
+        let Some(fallback) = fallback else {
+            return Err(first).with_context(|| format!("cannot write {}", beside.display()));
         };
-        write_atomically(&fallback, &text)?;
+        djane_files::create_folder_of(&fallback)
+            .and_then(|()| djane_files::write_atomically(&fallback, text.as_bytes(), Sync::No))
+            .with_context(|| format!("cannot write {}", fallback.display()))?;
         Ok(fallback)
     }
 }
 
-/// Write by way of a temporary file, so that a crash never leaves a
-/// half-written sidecar behind.
-fn write_atomically(file: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("cannot create folder {}", dir.display()))?;
+/// Whether `file` is a sidecar of a format later than this version's.
+fn is_from_a_later_version(file: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Head {
+        version: u32,
     }
-    let mut tmp = file.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, file).with_context(|| format!("cannot write {}", file.display()))
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Head>(&text).ok())
+        .is_some_and(|head| head.version > VERSION)
 }

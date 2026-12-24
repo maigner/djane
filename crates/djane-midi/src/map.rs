@@ -272,12 +272,17 @@ impl Mapping {
                 .collect(),
         };
         let text = toml::to_string_pretty(&stored).context("cannot encode the MIDI mapping")?;
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("cannot create folder {}", dir.display()))?;
-        }
-        std::fs::write(file, text).with_context(|| format!("cannot write {}", file.display()))
+        write_settings(file, &text)
     }
+}
+
+/// Write one of the settings files, whole or not at all: a file cut short
+/// would read as "no mappings" the next time.
+pub(crate) fn write_settings(file: &Path, text: &str) -> Result<()> {
+    djane_files::create_folder_of(file)
+        .with_context(|| format!("cannot create the folder for {}", file.display()))?;
+    djane_files::write_atomically(file, text.as_bytes(), djane_files::Sync::Yes)
+        .with_context(|| format!("cannot write {}", file.display()))
 }
 
 #[derive(Serialize, Deserialize)]

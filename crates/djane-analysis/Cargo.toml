@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+djane-files = { version = "0.1.0", path = "../djane-files" }
 realfft = "3.5.1"
 serde = { version = "1.0.230", features = ["derive"] }
 # float_roundtrip: a number read back from a sidecar is exactly the one

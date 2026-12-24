@@ -80,6 +80,30 @@ impl TempoMap {
         Some((position.round().max(0.0) as usize).min(last))
     }
 
+    /// Running number of the beat nearest to `time_s`, counting on beyond
+    /// both ends of the grid at the tempo there: −1 is where a beat before
+    /// the first would be.
+    pub fn beat_number(&self, time_s: f64) -> Option<i64> {
+        self.beat_position(time_s).filter(|p| p.is_finite()).map(|p| p.round() as i64)
+    }
+
+    /// Running number of a beat of the grid that is a ONE, given that the
+    /// beat nearest to `one_s` is one (also if that lies outside the grid:
+    /// then a ONE whole bars from it is taken).
+    pub fn one_within(&self, one_s: f64, beats_per_bar: u32) -> Option<usize> {
+        let last = self.beat_count().checked_sub(1)? as i64;
+        let per_bar = beats_per_bar.max(1) as i64;
+        let mut beat = self.beat_number(one_s)?;
+        if beat < 0 {
+            beat += (-beat + per_bar - 1) / per_bar * per_bar;
+        }
+        if beat > last {
+            beat -= (beat - last + per_bar - 1) / per_bar * per_bar;
+        }
+        // A grid shorter than a bar may have no ONE in it at all.
+        Some(beat.clamp(0, last) as usize)
+    }
+
     /// Where `time_s` falls on the grid, counted in beats: 3.5 is half-way
     /// between beat 3 and beat 4. Before the first beat it is negative. The
     /// last segment's tempo carries on past the last beat.
@@ -159,7 +183,7 @@ impl BarGrid {
     /// 0 for the ONE, up to `beats_per_bar − 1`.
     pub fn beat_in_bar(&self, tempo: &TempoMap, beat: usize) -> u32 {
         let per_bar = self.beats_per_bar.max(1) as i64;
-        let one = tempo.nearest_beat(self.one_s).unwrap_or(0) as i64;
+        let one = tempo.beat_number(self.one_s).unwrap_or(0);
         (beat as i64 - one).rem_euclid(per_bar) as u32
     }
 }

@@ -128,7 +128,7 @@ impl Settings {
 
     pub fn save(&self, file: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("cannot encode the settings")?;
-        write_atomically(file, &text)
+        write_atomically(file, &text, djane_files::Sync::Yes)
     }
 
     /// The same settings with every value brought into its allowed range:

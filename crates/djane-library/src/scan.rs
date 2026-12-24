@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
+use djane_files::Sync;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -108,20 +109,16 @@ impl Index {
 
     pub fn save(&self, file: &Path) -> Result<()> {
         let text = serde_json::to_string(self).context("cannot encode the library index")?;
-        write_atomically(file, &text)
+        // Only a cache: it need not wait for the disk.
+        write_atomically(file, &text, Sync::No)
     }
 }
 
-/// Write `text` to `file` by way of a temporary file, so that a crash never
-/// leaves a half-written file behind.
-pub(crate) fn write_atomically(file: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("cannot create folder {}", dir.display()))?;
-    }
-    let mut tmp = file.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, file).with_context(|| format!("cannot write {}", file.display()))
+/// Write `text` to `file`, in a folder of the app's own (made if it is not
+/// there), by way of a temporary file: the file is never left half-written.
+pub(crate) fn write_atomically(file: &Path, text: &str, sync: Sync) -> Result<()> {
+    djane_files::create_folder_of(file)
+        .with_context(|| format!("cannot create the folder for {}", file.display()))?;
+    djane_files::write_atomically(file, text.as_bytes(), sync)
+        .with_context(|| format!("cannot write {}", file.display()))
 }

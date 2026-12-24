@@ -173,6 +173,79 @@ fn a_read_only_music_folder_uses_the_fallback_folder() {
     assert!(without.is_err(), "with nowhere to write, the failure is reported");
 }
 
+#[cfg(unix)]
+#[test]
+fn of_two_sidecars_the_one_written_last_counts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, track) = workspace("two-sidecars");
+    let fallback = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("two-sidecars-fallback");
+    let _ = std::fs::remove_dir_all(&fallback);
+    let store = Store { fallback_dir: Some(fallback.clone()) };
+    let count = |dir: &Path| std::fs::read_dir(dir).map_or(0, |d| d.count());
+
+    // Analysed while the folder could be written to …
+    let mut sidecar = analyse_file(&store, &track, false).unwrap();
+    assert!(Store::beside(&track).exists());
+    // … and corrected by hand once it no longer can.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(dir.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: this account can write to read-only folders");
+        return;
+    }
+    sidecar.set_key(Key { tonic: 2, minor: false });
+    let written = store.write(&track, &sidecar);
+    let reread = store.read(&track);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(written.unwrap().starts_with(&fallback));
+    assert_eq!(reread.as_ref(), Some(&sidecar), "the correction is what is read back");
+
+    // Written next to the track again, it is the only one.
+    sidecar.set_key(Key { tonic: 4, minor: true });
+    assert_eq!(store.write(&track, &sidecar).unwrap(), Store::beside(&track));
+    assert_eq!(count(&fallback), 0);
+    assert_eq!(store.read(&track), Some(sidecar));
+    assert_eq!(count(&dir), 2, "the track and its sidecar, no temporary files");
+}
+
+#[test]
+fn a_sidecar_from_a_later_version_is_left_as_it_is() {
+    let (_dir, track) = workspace("later-version");
+    let later = r#"{ "version": 2, "source": { "size": 1, "mtime_s": 1, "duration_s": 8.0 },
+        "grid": { "bars": "in some new form", "edited_by_user": true } }"#;
+    std::fs::write(Store::beside(&track), later).unwrap();
+
+    assert!(store().read(&track).is_none(), "this version cannot use it");
+    let error = analyse_file(&store(), &track, false).unwrap_err();
+    assert!(format!("{error:#}").contains("later version"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(Store::beside(&track)).unwrap(), later);
+
+    // The track is analysed and usable all the same.
+    let analysis = djane_analysis::analyse::analyse(&store(), &track, false).unwrap();
+    assert!(analysis.sidecar.is_complete());
+    assert!(analysis.not_kept.is_some());
+}
+
+#[test]
+fn sections_this_version_does_not_know_are_kept() {
+    let (_dir, track) = workspace("unknown-sections");
+    analyse_file(&store(), &track, false).unwrap();
+    let file = Store::beside(&track);
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    json["cue_points"] = serde_json::json!([{ "at_s": 12.5, "name": "drop" }]);
+    std::fs::write(&file, serde_json::to_string(&json).unwrap()).unwrap();
+
+    let mut sidecar = store().read(&track).unwrap();
+    assert!(sidecar.is_complete());
+    sidecar.set_key(Key { tonic: 9, minor: true });
+    store().write(&track, &sidecar).unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(json["cue_points"][0]["name"], "drop");
+    assert_eq!(json["key"]["edited_by_user"], true);
+}
+
 #[test]
 fn a_track_without_a_beat_is_not_analysed_over_and_over() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-beat");
@@ -231,10 +304,43 @@ fn shifting_the_grid_moves_beats_and_one_together() {
     assert!(s.shift_grid(-0.3));
     assert_eq!(beats(&s, 3), [0.46, 0.96, 1.46]);
     assert_eq!(s.tempo.as_ref().unwrap().map.beat_count(), 120);
+    // The beat that was the ONE is now before the start (at −0.04 s) and
+    // no longer part of the grid. The bars stay where they are in the
+    // music all the same: the next ONE is four beats on, at 1.96 s.
+    assert!((s.grid.as_ref().unwrap().one_s - 1.96).abs() < 1e-9);
+    assert_eq!(bar_positions(&s, 5), [1, 2, 3, 0, 1]);
 
     let mut s = sixty_seconds_at_120();
     assert!(s.shift_grid_half_a_beat());
     assert_eq!(beats(&s, 3), [0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn a_grid_moved_a_touch_earlier_keeps_its_bars() {
+    // A track that starts on its first kick, the ONE, 3 ms in.
+    let mut s = Sidecar::new(Source { size: 1, mtime_s: 1, duration_s: 60.0 });
+    assert!(s.set_steady_tempo(120.0, 0.003));
+    assert_eq!(bar_positions(&s, 5), [0, 1, 2, 3, 0]);
+    // One step of 5 ms to the left puts that beat before the start.
+    assert!(s.shift_grid(-0.005));
+    assert_eq!(beats(&s, 4), [0.498, 0.998, 1.498, 1.998]);
+    assert_eq!(bar_positions(&s, 5), [1, 2, 3, 0, 1]);
+    // And back: the first beat is the ONE again.
+    assert!(s.shift_grid(0.005));
+    assert_eq!(beats(&s, 2), [0.003, 0.503]);
+    assert_eq!(bar_positions(&s, 5), [0, 1, 2, 3, 0]);
+}
+
+#[test]
+fn the_tempo_is_not_doubled_or_halved_out_of_all_reason() {
+    let mut s = sixty_seconds_at_120();
+    assert!(s.double_tempo());
+    assert!(!s.double_tempo(), "480 BPM");
+    assert_eq!(s.tempo.as_ref().unwrap().bpm, 240.0);
+    let mut s = sixty_seconds_at_120();
+    assert!(s.halve_tempo() && s.halve_tempo());
+    assert!(!s.halve_tempo(), "15 BPM");
+    assert_eq!(s.tempo.as_ref().unwrap().bpm, 30.0);
 }
 
 #[test]

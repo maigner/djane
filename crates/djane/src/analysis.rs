@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use djane_analysis::analyse::analyse_file;
+use djane_analysis::analyse::analyse;
 use djane_analysis::sidecar::{Sidecar, Store};
 
 /// What the lists show about a track.
@@ -66,7 +66,15 @@ impl Analyser {
         std::thread::spawn(move || {
             lower_priority();
             for path in job_queue {
-                let result = analyse_file(&worker_store, &path, false).map_err(|e| format!("{e:#}"));
+                let result = match analyse(&worker_store, &path, false) {
+                    Ok(analysis) => {
+                        if let Some(error) = analysis.not_kept {
+                            eprintln!("sidecar: {error:#}");
+                        }
+                        Ok(analysis.sidecar)
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                };
                 if result_tx.send((path, result)).is_err() {
                     break; // the app is closing
                 }

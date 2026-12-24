@@ -54,8 +54,16 @@ pub fn load(path: &Path, store: Option<&Store>) -> Result<Loaded, String> {
     let peaks = Peaks::compute(&track, OVERVIEW_BUCKETS);
     let detail = Peaks::compute(&track, (track.duration_s() * DETAIL_PER_SECOND) as usize);
     let name = djane_library::meta::read_meta(path).display_name();
-    let sidecar =
-        store.and_then(|store| sidecar_for(store, path, &track.samples, track.sample_rate).ok());
+    let sidecar = store
+        .and_then(|store| sidecar_for(store, path, &track.samples, track.sample_rate).ok())
+        .map(|analysis| {
+            // The grid and key are used all the same; they are only not
+            // there the next time without analysing again.
+            if let Some(error) = analysis.not_kept {
+                eprintln!("sidecar: {error:#}");
+            }
+            analysis.sidecar
+        });
     Ok(Loaded { track: Arc::new(track), peaks, detail, name, sidecar })
 }
 

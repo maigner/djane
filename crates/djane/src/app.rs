@@ -1638,7 +1638,7 @@ fn engine_grid(sidecar: &Sidecar) -> Option<Arc<BeatGrid>> {
         .iter()
         .map(|s| GridSegment { start_s: s.start_s, period_s: 60.0 / s.bpm, beats: s.beats })
         .collect();
-    let one = tempo.map.nearest_beat(bars.one_s)? as i64;
+    let one = tempo.map.beat_number(bars.one_s)?;
     BeatGrid::new(segments, bars.beats_per_bar, one).map(Arc::new)
 }
 

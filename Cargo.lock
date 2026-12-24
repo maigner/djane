@@ -1171,6 +1171,7 @@ name = "djane-analysis"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "djane-files",
  "realfft",
  "serde",
  "serde_json",
@@ -1210,11 +1211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "djane-files"
+version = "0.1.0"
+
+[[package]]
 name = "djane-library"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "djane-files",
  "lofty",
  "rayon",
  "serde",
@@ -1229,6 +1235,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "djane-engine",
+ "djane-files",
  "libc",
  "midir",
  "serde",

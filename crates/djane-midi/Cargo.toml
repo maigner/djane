@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+djane-files = { version = "0.1.0", path = "../djane-files" }
 djane-engine = { version = "0.1.0", path = "../djane-engine" }
 libc = "0.2.192"
 midir = "0.11.2"

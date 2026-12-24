@@ -41,7 +41,7 @@ pub fn write(
     entries: &[PathBuf],
     info: impl Fn(&Path) -> Option<EntryInfo>,
 ) -> Result<()> {
-    write_atomically(file, &format(entries, info))
+    write_atomically(file, &format(entries, info), djane_files::Sync::Yes)
 }
 
 fn format(entries: &[PathBuf], info: impl Fn(&Path) -> Option<EntryInfo>) -> String {
