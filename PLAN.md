@@ -414,11 +414,12 @@ As built in milestone 2: `⌘F` (Ctrl+F on Linux) puts the cursor in the search
 field; up and down move through the results; `Enter` adds the selected result to
 playlist A and `Shift+Enter` to playlist B.
 
-As built with the artists' headings in the library (section 10): the arrows go
-from track to track, past the headings; `Page Up` and `Page Down` move by what
-is in view; `Home` and `End` go to the ends of the list while the search field
-is empty (with text in it they move in the text). On an artist whose tracks are
-folded away, `Enter` brings them back.
+As built with the headings in the library (section 10): the arrows go from
+heading to heading in the folded list, and from track to track where tracks are
+listed, past the heading above them; `Page Up` and `Page Down` move by what is
+in view; `Home` and `End` go to the ends of the list while the search field is
+empty (with text in it they move in the text). On a heading whose tracks are
+folded away, `Enter` lists them, and folds those that were listed.
 
 As built in milestone 9:
 
@@ -771,9 +772,16 @@ trying the clock without hardware.
   and under it the tracks by title, the album after it in grey. Case and
   accents do not make two artists; tracks without an artist tag come first,
   under "No artist tag".
-  - A click on a heading folds the artist's tracks away or brings them back.
-    The mark in front of "Library" folds all of them, which leaves a list of
-    the artists; a click on one opens it.
+  - The list starts folded: the headings only, so that there is as little to
+    scroll through as can be (1,023 artists where there are 23,475 tracks).
+    A click on a heading lists its tracks under it, and folds the one that
+    was open: one at a time. The heading stays where it is in the window;
+    if its tracks do not all show from there, the list moves up just as far
+    as it takes, at most until the heading is at the top. A click on the
+    open heading folds it again.
+  - The mark in front of "Library" lists all tracks under all headings, and
+    folds them again. With all tracks listed, a click on a heading folds
+    that one away and leaves the others.
   - The artist whose tracks are at the top of the list stays there as a
     heading while they go by underneath, until the next heading pushes it out.
   - What a search finds is listed in full, nothing folded. An artist of whom
@@ -803,7 +811,7 @@ trying the clock without hardware.
   Newest goes by the date of the file, which is all the library knows about
   when a track came into it. In the orders by tempo and by key the tracks
   that have not been analysed come last, under a heading and a `?` of their
-  own. Headings fold in every order; a change of order unfolds the list.
+  own. Headings fold in every order, and every order starts folded.
 - **Fits** keeps only the tracks that go with the deck that is playing (the
   one the crossfader favours if both are): a tempo that can be met within the
   pitch range, as it is or at half or double time, and a key that mixes, which

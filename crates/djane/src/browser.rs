@@ -227,10 +227,13 @@ pub struct Browser {
     /// and per mark the row of the first heading filed under it.
     marks: Vec<String>,
     mark_rows: Vec<Option<usize>>,
-    /// Only the headings are listed, not their tracks.
+    /// Only the headings are listed, not their tracks: how the list
+    /// starts, so that there is as little of it to scroll through as can
+    /// be. In a folded list one heading is open at a time.
     folded: bool,
     /// Headings (their [`Group::key`]) that are the other way round:
-    /// opened in a folded list, or folded away in an open one.
+    /// the one opened in a folded list, or those folded away in an open
+    /// one.
     turned: HashSet<String>,
     /// Keep only the tracks that go with the deck that is playing.
     fits: bool,
@@ -322,7 +325,7 @@ impl Browser {
             group_rows: Vec::new(),
             marks: Vec::new(),
             mark_rows: Vec::new(),
-            folded: false,
+            folded: true,
             turned: HashSet::new(),
             fits: false,
             playing: None,
@@ -410,14 +413,14 @@ impl Browser {
         !self.query.trim().is_empty() || self.fits_by.is_some()
     }
 
-    /// Sort the list by something else. It starts at its top, unfolded.
+    /// Sort the list by something else. It starts at its top, folded.
     fn set_order(&mut self, order: Order) {
         if order == self.order {
             return;
         }
         self.order = order;
         self.update_settings(|settings| settings.library_order = order);
-        self.folded = false;
+        self.folded = true;
         self.turned.clear();
         self.selected = 0;
         self.scroll_to_row = Some(0);
@@ -504,6 +507,12 @@ impl Browser {
 
     /// Fold a heading's tracks away, or bring them back. The keyboard goes
     /// to the heading, or to the first of the tracks.
+    ///
+    /// In a folded list, opening one heading folds the one that was open:
+    /// the list stays as short as it can be. The heading stays where it is
+    /// in the window, even if rows above it have gone; if its tracks do
+    /// not all show from there, the list moves up just as far as it takes,
+    /// at most until the heading is at the top.
     fn turn(&mut self, group: usize) {
         let Some(key) = self.groups.get(group).map(|g| g.key.clone()) else {
             return;
@@ -511,12 +520,35 @@ impl Browser {
         if self.narrowed() {
             return;
         }
-        if !self.turned.remove(&key) {
+        let opening = !self.is_open(group);
+        let was_at = self.group_rows.get(group).copied();
+        if self.folded {
+            self.turned.clear();
+            if opening {
+                self.turned.insert(key);
+            }
+        } else if !self.turned.remove(&key) {
             self.turned.insert(key);
         }
         self.lay_out_rows();
-        if let Some(&heading) = self.group_rows.get(group) {
-            self.selected = self.selectable_near(heading);
+        let (Some(was_at), Some(&heading)) = (was_at, self.group_rows.get(group)) else {
+            return;
+        };
+        self.selected = self.selectable_near(heading);
+
+        // How far down the window the heading was. One that was kept at
+        // the top while its tracks went by counts as at the top.
+        let down = was_at.saturating_sub(self.top_row);
+        let mut top = heading.saturating_sub(down);
+        if opening {
+            let last = heading + self.groups[group].results.len();
+            let room = self.rows_in_view.max(1);
+            if last >= top + room {
+                top = (last + 1 - room).min(heading);
+            }
+        }
+        if top != self.top_row {
+            self.scroll_to_row = Some(top);
         }
     }
 
@@ -1020,7 +1052,6 @@ impl Browser {
                 self.add_to_playlist(deck, path);
             } else if let Some(Row::Heading(group)) = self.rows.get(self.selected).copied() {
                 self.turn(group);
-                self.scroll_to_selected = true;
             }
             response.request_focus();
         }
@@ -1259,13 +1290,6 @@ impl Browser {
         }
         if let Some(group) = turn {
             self.turn(group);
-            // A heading that was not at the top stays where it is. One
-            // that was kept there has its own place further up: go to it.
-            if let Some(&heading) = self.group_rows.get(group)
-                && heading < self.top_row
-            {
-                self.scroll_to_row = Some(heading);
-            }
         }
     }
 
@@ -2261,7 +2285,9 @@ mod tests {
         // The frame in which the ⌘ and F keys come back up. (The field keeps
         // the arrow keys to itself only from its second focused frame on.)
         frame(&ctx, &mut b, Modifiers::NONE, vec![]);
-        // The keyboard starts on the first track, not on its heading.
+        // With all tracks listed, the keyboard starts on the first track,
+        // not on its heading.
+        b.set_folded(false);
         assert_eq!(b.results.len(), 3);
         assert_eq!(selected_name(&b).as_deref(), Some("untagged file"));
 
@@ -2299,32 +2325,56 @@ mod tests {
     fn the_library_is_listed_under_its_artists() {
         let (mut b, ctx, _paths) = browser("artists");
         frame(&ctx, &mut b, Modifiers::NONE, vec![]);
-        // (The tracks without an artist tag come first, under a heading
-        // that has no artist's name.)
-        let open =
-            [" (1)", "  untagged file", "Beyoncé (1)", "  Déjà Vu", "New Order (1)", "  Blue Monday"];
-        assert_eq!(listed(&b), open);
+        // The list starts folded: the artists, and nothing to scroll
+        // through but them. (The tracks without an artist tag come first,
+        // under a heading that has no artist's name.)
+        let folded = [" (1)", "Beyoncé (1)", "New Order (1)"];
+        assert_eq!(listed(&b), folded);
+        assert_eq!((b.selected, selected_name(&b)), (0, None), "the keyboard is on a heading");
 
-        // One artist's tracks folded away, by a click on its heading: the
-        // keyboard is on the heading, and Enter brings the tracks back.
+        // A click on a heading lists its tracks, and the keyboard is on
+        // the first of them.
         b.turn(1);
-        assert_eq!(listed(&b), [" (1)", "  untagged file", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "  Déjà Vu", "New Order (1)"]);
+        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
+        // Opening another folds the one that was open: one at a time.
+        b.turn(2);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
+        // A click on the open one folds it again.
+        b.turn(2);
+        assert_eq!(listed(&b), folded);
         assert_eq!((b.selected, selected_name(&b)), (2, None));
+
+        // From the keyboard: Enter on a heading opens it, the arrows go
+        // on to the other headings, and Enter there opens that one instead.
         frame(&ctx, &mut b, Modifiers::COMMAND, vec![key(Key::F, Modifiers::COMMAND)]);
         frame(&ctx, &mut b, Modifiers::NONE, vec![]);
         frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
-        assert_eq!(listed(&b), open);
-        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
-        assert!(names(&b, 0).is_empty(), "Enter on a heading adds nothing to a playlist");
-
-        // Only the artists: every heading can be gone to, and opened.
-        b.set_folded(true);
-        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)"]);
-        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::End, Modifiers::NONE)]);
-        assert_eq!(b.selected, 2);
-        b.turn(2);
         assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
         assert_eq!(selected_name(&b).as_deref(), Some("New Order – Blue Monday"));
+        assert!(names(&b, 0).is_empty(), "Enter on a heading adds nothing to a playlist");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(b.rows.get(b.selected), Some(&Row::Heading(1)));
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "  Déjà Vu", "New Order (1)"]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu"], "Enter on a track adds it");
+
+        // All tracks listed, by the mark in front of "Library": a click
+        // on a heading folds that one away, and leaves the others.
+        b.set_folded(false);
+        let open =
+            [" (1)", "  untagged file", "Beyoncé (1)", "  Déjà Vu", "New Order (1)", "  Blue Monday"];
+        assert_eq!(listed(&b), open);
+        b.turn(1);
+        b.turn(0);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
+        b.turn(1);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "  Déjà Vu", "New Order (1)", "  Blue Monday"]);
+        // And folded again, all of them.
+        b.set_folded(true);
+        assert_eq!(listed(&b), folded);
+        b.turn(2);
 
         // What a search finds is listed in full, whatever is folded away,
         // and nothing of it folds. An artist of whom it finds one track
@@ -2334,14 +2384,52 @@ mod tests {
         assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
         b.turn(0);
         assert_eq!(listed(&b), ["Beyoncé – Déjà Vu"]);
-        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
-        assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu"]);
+        frame(&ctx, &mut b, Modifiers::SHIFT, vec![key(Key::Enter, Modifiers::SHIFT)]);
+        assert_eq!(names(&b, 1), ["Beyoncé – Déjà Vu"]);
         // With the search cleared, the list is folded as it was.
         b.query.clear();
         b.run_search(&|_| TrackFacts::Unknown);
         assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
-        b.set_folded(false);
-        assert_eq!(listed(&b), open);
+    }
+
+    #[test]
+    fn an_opened_heading_shows_its_tracks_with_as_little_movement_as_can_be() {
+        let (mut b, ctx, _paths) = browser("open-in-view");
+        b.set_library(made_up_library());
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        assert_eq!(listed(&b), ["ABBA (3)", "Björk (1)", "Blondie (1)"]);
+
+        // A window with room for three rows, the list at its top.
+        (b.top_row, b.rows_in_view, b.scroll_to_row) = (0, 3, None);
+        // Björk, in the middle: heading and track show where they are.
+        b.turn(1);
+        assert_eq!(b.scroll_to_row, None);
+        // Blondie, below: Björk folds, which moves nothing above Blondie;
+        // its track is just out of view, and the list moves up one row.
+        b.turn(2);
+        assert_eq!(listed(&b), ["ABBA (3)", "Björk (1)", "Blondie (1)", "  Call Me"]);
+        assert_eq!(b.scroll_to_row.take(), Some(1));
+        b.top_row = 1;
+        // ABBA has more tracks than fit: its heading goes to the top, and
+        // no further.
+        b.turn(0);
+        assert_eq!(listed(&b).len(), 6);
+        assert_eq!(b.scroll_to_row.take(), Some(0));
+
+        // The list scrolled down into ABBA's tracks, Blondie's heading on
+        // the last row in view. Opening it folds ABBA, three rows above
+        // it: the heading stays on its row of the window, as far as the
+        // list goes, and the list is where its track shows.
+        (b.top_row, b.rows_in_view) = (3, 3);
+        assert_eq!(b.group_rows[2], 5);
+        b.turn(2);
+        assert_eq!(listed(&b), ["ABBA (3)", "Björk (1)", "Blondie (1)", "  Call Me"]);
+        assert_eq!(b.scroll_to_row.take(), Some(1));
+        // Folding it again moves nothing.
+        b.top_row = 1;
+        b.turn(2);
+        assert_eq!(b.scroll_to_row, None);
+        assert_eq!(b.rows.get(b.selected), Some(&Row::Heading(2)));
     }
 
     #[test]
@@ -2372,8 +2460,11 @@ mod tests {
         // By album: all of them in one go.
         assert_eq!(found(&mut b, "arrival"), ["ABBA (2)", "  Dancing Queen", "  Money, Money, Money"]);
         assert_eq!(found(&mut b, "call"), ["Blondie – Call Me"]);
-        // Without a search, every artist has a heading.
-        assert_eq!(found(&mut b, "").len(), 8);
+        // Without a search: the artists, folded; unfolded, each with its
+        // heading.
+        assert_eq!(found(&mut b, ""), ["ABBA (3)", "Björk (1)", "Blondie (1)"]);
+        b.set_folded(false);
+        assert_eq!(listed(&b).len(), 8);
     }
 
     #[test]
@@ -2381,7 +2472,11 @@ mod tests {
         let (mut b, ctx, _paths) = browser("letters");
         frame(&ctx, &mut b, Modifiers::NONE, vec![]);
         let row_of = |b: &Browser, letter: &str| b.row_of_mark(mark(b, letter));
-        // No artist tag is under #, Beyoncé under B, New Order under N.
+        // In the folded list the marks go to the artists' headings.
+        assert_eq!((row_of(&b, "#"), row_of(&b, "B"), row_of(&b, "N")), (Some(0), Some(1), Some(2)));
+        // With all tracks listed: no artist tag is under #, Beyoncé under
+        // B, New Order under N.
+        b.set_folded(false);
         assert_eq!(row_of(&b, "#"), Some(0));
         assert_eq!(row_of(&b, "B"), Some(2));
         assert_eq!(row_of(&b, "N"), Some(4));
@@ -2474,13 +2569,16 @@ mod tests {
         };
         let view = View { facts: &facts, ..quiet_view() };
         draw(&ctx, &mut b, 420.0, &view);
-        assert_eq!(listed(&b).len(), 8, "by artist: three headings, five tracks");
-        b.set_folded(true);
+        assert_eq!(listed(&b).len(), 3, "by artist, folded: three headings");
+        b.turn(0);
 
-        // By album, the tracks in the order of their files. The list is
-        // unfolded again: what was folded were the artists.
+        // By album: the list is folded again, with nothing open, since
+        // what was open was an artist. Unfolded, the tracks are in the
+        // order of their files.
         b.set_order(Order::Album);
         draw(&ctx, &mut b, 420.0, &view);
+        assert_eq!(listed(&b), ["Arrival (2)", "Greatest (1)", "Post (1)", "Waterloo (1)"]);
+        b.set_folded(false);
         assert_eq!(
             listed(&b),
             [
@@ -2508,6 +2606,8 @@ mod tests {
         // the tracks of which none is known.
         b.set_order(Order::Tempo);
         draw(&ctx, &mut b, 420.0, &view);
+        assert_eq!(listed(&b).len(), 5, "the tempos");
+        b.set_folded(false);
         assert_eq!(
             listed(&b),
             [
@@ -2535,6 +2635,7 @@ mod tests {
         // By key, round the wheel; within a key the slowest first.
         b.set_order(Order::Key);
         draw(&ctx, &mut b, 420.0, &view);
+        b.set_folded(false);
         assert_eq!(
             listed(&b),
             [
@@ -2549,23 +2650,28 @@ mod tests {
                 "  Call Me"
             ]
         );
-        // Headings fold in every order, and the list scrolls and draws.
+        // Headings fold in every order, every order starts folded, and
+        // the list scrolls and draws.
         b.turn(0);
         assert_eq!(listed(&b).len(), 7);
         for order in Order::ALL {
             b.set_order(order);
             draw(&ctx, &mut b, 420.0, &view);
-            assert!(!b.folded && b.turned.is_empty());
+            assert!(b.folded && b.turned.is_empty());
+            assert_eq!(listed(&b).len(), b.groups.len());
+            b.turn(0);
+            draw(&ctx, &mut b, 120.0, &view);
+            b.set_folded(false);
             b.jump_to(3);
             draw(&ctx, &mut b, 120.0, &view);
-            b.set_folded(true);
-            draw(&ctx, &mut b, 120.0, &view);
-            assert_eq!(listed(&b).len(), b.groups.len());
+            assert_eq!(listed(&b).len(), b.groups.len() + 5);
         }
         // Nothing is known about when the made-up files were made.
         b.set_order(Order::Newest);
         draw(&ctx, &mut b, 420.0, &view);
-        assert_eq!(listed(&b).len(), 6, "one heading, five tracks");
+        assert_eq!(listed(&b).len(), 1, "one heading");
+        b.turn(0);
+        assert_eq!(listed(&b).len(), 6, "and under it the five tracks");
     }
 
     #[test]
@@ -2595,7 +2701,7 @@ mod tests {
         // line of its own, as after a search.
         let view = View { facts: &facts, reference: Some(playing), ..quiet_view() };
         draw(&ctx, &mut b, 420.0, &view);
-        assert_eq!(listed(&b).len(), 8, "not switched on: everything");
+        assert_eq!((b.results.len(), listed(&b).len()), (5, 3), "not switched on: everything, folded");
         b.fits = true;
         draw(&ctx, &mut b, 420.0, &view);
         assert_eq!(listed(&b), ["ABBA – Waterloo", "Björk – Army of Me"]);
@@ -2617,16 +2723,16 @@ mod tests {
         draw(&ctx, &mut b, 420.0, &View { facts: &facts, reference: Some(no_key), ..quiet_view() });
         assert_eq!(listed(&b), ["ABBA (2)", "  Money, Money, Money", "  Waterloo", "Björk – Army of Me"]);
 
-        // Nothing plays: nothing is left out, and the list folds again.
+        // Nothing plays: nothing is left out, and the list is folded again.
         draw(&ctx, &mut b, 420.0, &View { facts: &facts, ..quiet_view() });
-        assert_eq!(listed(&b).len(), 8);
+        assert_eq!((b.results.len(), listed(&b).len()), (5, 3));
         assert!(!b.narrowed());
         // A deck starts again: back to what goes with it.
         draw(&ctx, &mut b, 420.0, &view);
         assert_eq!(listed(&b).len(), 2);
         b.fits = false;
         draw(&ctx, &mut b, 420.0, &view);
-        assert_eq!(listed(&b).len(), 8);
+        assert_eq!((b.results.len(), listed(&b).len()), (5, 3));
     }
 
     #[test]
