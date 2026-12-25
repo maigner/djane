@@ -1023,8 +1023,15 @@ impl App {
                         chosen = Some(None);
                     }
                     for output in &self.audio.outputs {
-                        let label = format!("{} ({} outputs)", output.name, output.channels);
-                        if ui.selectable_label(!follows && output.name == current, label).clicked() {
+                        let is_current = !follows && output.name == current;
+                        // A device in use cannot be asked how many outputs
+                        // it has; of the one in use here it is known.
+                        let playing = self.audio.stream().filter(|_| is_current).map(|s| s.channels);
+                        let label = match output.channels.or(playing) {
+                            Some(channels) => format!("{} ({channels} outputs)", output.name),
+                            None => format!("{} (in use)", output.name),
+                        };
+                        if ui.selectable_label(is_current, label).clicked() {
                             chosen = Some(Some(output.name.clone()));
                         }
                     }

@@ -822,6 +822,15 @@ As built in milestone 9.
   it again when it is back. The decks do not run on without it: they carry on
   from where they were. Nothing is sent to another device meanwhile; to play on
   another one, choose it under Output.
+- The output chooser offers the sound cards, each once, the ones with outputs
+  for master and cue first. On Linux the system lists every way of reaching a
+  card as a device of its own, all under the card's name (92 on the machine it
+  was tried on, seven of them "M4, USB Audio"); kept are the cards themselves
+  (`hw:` in ALSA's words: all channels, nothing in between), without the
+  sockets for a screen that have no screen plugged in. The others can still be
+  had by name with `--device` or in `settings.toml`. A card is one program's at
+  a time there: while the system's sound plays on the M4, djane cannot have it,
+  and the other way round; a card that is taken is listed as "in use".
 - **"System default"** in the output chooser follows whatever the system's
   output is, also when that changes. That is for trying things at home, not for
   playing out: when an interface that was the system's default is unplugged,
@@ -1348,6 +1357,10 @@ Built and checked on this Mac:
       Where only the libclang library is installed and not `libclang-dev`, the
       build stops at `stddef.h`; it passes with
       `BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/lib/gcc/x86_64-linux-gnu/13/include"`.
+- [x] The output chooser on Linux: 6 devices to choose from where there were
+      92 (section 10), the M4 first; `--device M4` finds it, which it did not
+      while seven devices had that name; the M4 stays in the list while djane
+      plays on it. Tried with the app started on the M4, without sound.
 - [x] The MIDI clock on a busy machine (found while the Linux build kept this
       Mac busy): the ticks fell some 5 ms behind the beat and jumped back in
       steps of 10 ms. Fixed (section 9), with a test of the arithmetic, and

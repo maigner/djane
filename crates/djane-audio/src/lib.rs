@@ -26,28 +26,82 @@ pub fn device_name(device: &Device) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputInfo {
     pub name: String,
-    pub channels: u16,
-    pub sample_rate: u32,
+    /// How many outputs it has, and its rate. `None` on Linux while a
+    /// program plays on it (this one, too): it cannot be asked then.
+    pub channels: Option<u16>,
+    pub sample_rate: Option<u32>,
     pub is_default: bool,
 }
 
-/// All output devices, the system default first.
+/// The output devices there are to choose from.
+///
+/// On Linux the system lists every way of reaching a sound card as a
+/// device of its own (the card itself, the card through a converter, as
+/// front, surround, digital and mixed output, by name and by number), all
+/// under the card's name: some ninety on a desktop machine, seven of them
+/// called "M4, USB Audio". Kept are the cards' outputs themselves, each
+/// once. They are the ones with all the card's channels and nothing in
+/// between. Sockets for a screen with no screen plugged in are left out
+/// as well. The system's default output is not among them there: it is
+/// not a card, and is had by asking for no device at all.
+pub fn output_devices(host: &Host) -> Result<Vec<Device>> {
+    let devices = host.output_devices().context("cannot list output devices")?;
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::Alsa {
+        let mut names = Vec::new();
+        return Ok(devices
+            .filter(|device| device.id().is_ok_and(|id| is_a_card_itself(id.id())))
+            .filter(|device| {
+                // A card comes by name and by number: once is enough.
+                let name = device_name(device);
+                let new = !names.contains(&name) && !is_an_empty_screen_socket(&name);
+                names.push(name);
+                new
+            })
+            .collect());
+    }
+    Ok(devices.collect())
+}
+
+/// Whether the ALSA device with this id is a sound card's output itself
+/// ("hw:CARD=M4,DEV=0"), and not one of the other ways of reaching it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_a_card_itself(pcm_id: &str) -> bool {
+    pcm_id.starts_with("hw:")
+}
+
+/// Whether a device of this name is an HDMI or DisplayPort socket with no
+/// screen plugged in. With one, it goes by the screen's name ("HDA ATI
+/// HDMI, DELL P2415Q"); without, by its number ("HDA ATI HDMI, HDMI 2").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_an_empty_screen_socket(name: &str) -> bool {
+    let socket = name.rsplit(", ").next().unwrap_or(name);
+    socket
+        .strip_prefix("HDMI ")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The output devices to choose from: the system default first, then the
+/// ones with outputs for master and cue.
 pub fn list_outputs(host: &Host) -> Result<Vec<OutputInfo>> {
     let default_id = host.default_output_device().and_then(|d| d.id().ok());
-    let mut outputs: Vec<OutputInfo> = host
-        .output_devices()
-        .context("cannot list output devices")?
+    let mut outputs: Vec<OutputInfo> = output_devices(host)?
+        .into_iter()
         .filter_map(|device| {
-            let config = device.default_output_config().ok()?;
+            let config = device.default_output_config().ok();
+            // Elsewhere, a device that cannot say its format is no use.
+            if config.is_none() && !cfg!(target_os = "linux") {
+                return None;
+            }
             Some(OutputInfo {
                 name: device_name(&device),
-                channels: config.channels(),
-                sample_rate: config.sample_rate(),
+                channels: config.as_ref().map(|c| c.channels()),
+                sample_rate: config.as_ref().map(|c| c.sample_rate()),
                 is_default: default_id.is_some() && device.id().ok() == default_id,
             })
         })
         .collect();
-    outputs.sort_by_key(|o| !o.is_default);
+    outputs.sort_by_key(|o| (!o.is_default, o.channels.is_some_and(|c| c < 4)));
     Ok(outputs)
 }
 
@@ -59,22 +113,32 @@ pub fn name_matches(name: &str, query: &str) -> bool {
 
 /// The default output device, or the single output device whose name
 /// contains `query` (case-insensitive). An exact name always wins.
+///
+/// The devices there are to choose from are looked at first, and only
+/// then the others the system knows (on Linux: the sound servers, the
+/// device that discards everything).
 pub fn find_output(host: &Host, query: Option<&str>) -> Result<Device> {
     let Some(query) = query else {
         return host.default_output_device().context("no default output device");
     };
+    if let Some(device) = the_one_called(output_devices(host)?, query)? {
+        return Ok(device);
+    }
+    let all = host.output_devices().context("cannot list output devices")?.collect();
+    the_one_called(all, query)?.with_context(|| format!("no output device matches \"{query}\""))
+}
+
+/// The one of `devices` that `query` asks for, if any.
+fn the_one_called(devices: Vec<Device>, query: &str) -> Result<Option<Device>> {
     let needle = query.to_lowercase();
-    let mut matches: Vec<Device> = host
-        .output_devices()
-        .context("cannot list output devices")?
-        .filter(|d| name_matches(&device_name(d), query))
-        .collect();
+    let mut matches: Vec<Device> =
+        devices.into_iter().filter(|d| name_matches(&device_name(d), query)).collect();
     if let Some(exact) = matches.iter().position(|d| device_name(d).to_lowercase() == needle) {
-        return Ok(matches.remove(exact));
+        return Ok(Some(matches.remove(exact)));
     }
     match matches.len() {
-        0 => bail!("no output device matches \"{query}\""),
-        1 => Ok(matches.remove(0)),
+        0 => Ok(None),
+        1 => Ok(Some(matches.remove(0))),
         _ => {
             let names: Vec<String> = matches.iter().map(device_name).collect();
             bail!("\"{query}\" matches several devices: {}", names.join(", "))
@@ -313,4 +377,40 @@ where
         None,
     )?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_a_card_itself, is_an_empty_screen_socket};
+
+    #[test]
+    fn of_the_ways_to_a_sound_card_only_the_card_itself_is_offered() {
+        assert!(is_a_card_itself("hw:CARD=M4,DEV=0"));
+        assert!(is_a_card_itself("hw:CARD=5,DEV=0"));
+        for other in [
+            "plughw:CARD=M4,DEV=0",
+            "sysdefault:CARD=M4",
+            "front:CARD=M4,DEV=0",
+            "surround40:CARD=M4,DEV=0",
+            "iec958:CARD=M4,DEV=0",
+            "dmix:CARD=M4,DEV=0",
+            "default",
+            "pipewire",
+            "pulse",
+            "null",
+        ] {
+            assert!(!is_a_card_itself(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_screen_socket_counts_only_with_a_screen() {
+        assert!(is_an_empty_screen_socket("HDA ATI HDMI, HDMI 0"));
+        assert!(is_an_empty_screen_socket("HD-Audio Generic, HDMI 12"));
+        assert!(!is_an_empty_screen_socket("HDA ATI HDMI, DELL P2415Q"));
+        assert!(!is_an_empty_screen_socket("M4, USB Audio"));
+        assert!(!is_an_empty_screen_socket("USB Audio, USB Audio #1"));
+        assert!(!is_an_empty_screen_socket("HDA ATI HDMI"));
+        assert!(!is_an_empty_screen_socket("HDMI Mixer, HDMI Out"));
+    }
 }

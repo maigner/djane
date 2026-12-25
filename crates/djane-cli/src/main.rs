@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, SupportedStreamConfig};
@@ -230,12 +230,25 @@ fn devices() -> Result<()> {
 
     println!("Audio outputs");
     let mut found = false;
-    for device in host.output_devices().context("cannot list output devices")? {
+    // The devices there are to choose from, and the system's default where
+    // it is not one of them (on Linux, where it is no sound card).
+    let mut devices = djane_audio::output_devices(&host)?;
+    if let Some(default) = host.default_output_device()
+        && !devices.iter().any(|d| d.id().ok() == default_id)
+    {
+        devices.insert(0, default);
+    }
+    for device in devices {
+        let is_default = default_id.is_some() && device.id().ok() == default_id;
         let Ok(config) = device.default_output_config() else {
+            // On Linux: a sound card a program is playing on.
+            if cfg!(target_os = "linux") {
+                found = true;
+                println!("    {:<34} in use", djane_audio::device_name(&device));
+            }
             continue;
         };
         found = true;
-        let is_default = default_id.is_some() && device.id().ok() == default_id;
         println!(
             "  {} {:<34} {:>2} outputs  {:>6} Hz  {}",
             if is_default { "*" } else { " " },
