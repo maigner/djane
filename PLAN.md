@@ -414,6 +414,12 @@ As built in milestone 2: `⌘F` (Ctrl+F on Linux) puts the cursor in the search
 field; up and down move through the results; `Enter` adds the selected result to
 playlist A and `Shift+Enter` to playlist B.
 
+As built with the artists' headings in the library (section 10): the arrows go
+from track to track, past the headings; `Page Up` and `Page Down` move by what
+is in view; `Home` and `End` go to the ends of the list while the search field
+is empty (with text in it they move in the text). On an artist whose tracks are
+folded away, `Enter` brings them back.
+
 As built in milestone 9:
 
 - **Typing anywhere searches.** Text typed while the cursor is in no field goes
@@ -759,6 +765,31 @@ trying the clock without hardware.
   analysed).
   Results update per keystroke; an index of 50 000 tracks is searched in memory
   in well under a frame.
+- The library is listed by artist, for a library too large to take in as one
+  list (this was made for one of 23,475 tracks by 1,023 artists, some 2,300
+  screens of rows). Each artist has a heading with the number of its tracks,
+  and under it the tracks by title, the album after it in grey. Case and
+  accents do not make two artists; tracks without an artist tag come first,
+  under "No artist tag".
+  - A click on a heading folds the artist's tracks away or brings them back.
+    The mark in front of "Library" folds all of them, which leaves a list of
+    the artists; a click on one opens it.
+  - The artist whose tracks are at the top of the list stays there as a
+    heading while they go by underneath, until the next heading pushes it out.
+  - What a search finds is listed in full, nothing folded. An artist of whom
+    it finds one track has it in one line, "Artist – Title", on a heading's
+    band: a search across many artists does not take two rows a track.
+  - A strip of letters stands beside the list, `#` and A to Z. A click or a
+    drag along it brings the first artist under a letter to the top; the
+    letter the list is at is marked, letters without an artist are dim. Where
+    the list is too low for all 27, every second or third letter is written
+    and the others are dots.
+  - The number of tracks is written with its thousands apart: "23,475", or
+    "312 of 23,475" while a search leaves some out.
+- Tempo, key and length stand in columns of their own, in the library and in
+  the playlists, each set against its column's right-hand edge, so that they
+  can be read down the list. A row that has nothing for the columns at their
+  left-hand end (a track not analysed yet) gives that room to its name.
 - Playlist A and Playlist B: add from search, reorder by drag, remove, load to
   deck, optional auto-load of the next track when a deck ends. Saved as
   `playlist-a.m3u8` / `playlist-b.m3u8`; any `.m3u8` can be opened or saved under
@@ -884,8 +915,10 @@ where only the fonts differ.
 │   blend|cut           A ━━━━━━━━━━━━━━━━●━━━━━━━━━━━━━━━━ B          headroom ━●━     │
 │   headphones: cue ━●━ master      master meters                                       │
 ├──────────── PLAYLIST A ───────┬───────────── LIBRARY ─────────┬──────── PLAYLIST B ───┤
-│ 1 Track …        8A  126.0    │ search: ______________        │ 1 Track …  11B 128.0  │
-│ 2 Track …        7A  124.5    │ Artist – Title     8B  125.0  │ 2 Track …   analysing │
+│ 1 Track …    126.0  8A  5:40  │ ▾ Library  search: ________   │ 1 Track … 128.0 11B   │
+│ 2 Track …    124.5  7A  4:12  │ ▾ Artist                12  # │ 2 Track … analysing…  │
+│                               │    Title  Album  125.0 8B   A │                       │
+│                               │    Title  Album             B │                       │
 └───────────────────────────────┴───────────────────────────────┴───────────────────────┘
 ```
 

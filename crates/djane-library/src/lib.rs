@@ -10,4 +10,4 @@ pub mod search;
 pub mod settings;
 
 pub use meta::TrackMeta;
-pub use search::{Library, Query};
+pub use search::{ArtistGroup, LETTERS, Library, Query, letter_name};

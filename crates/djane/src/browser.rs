@@ -14,16 +14,28 @@ use djane_library::meta::file_stem;
 use djane_library::playlist::{self, EntryInfo, Playlist};
 use djane_library::scan::{Index, ScanProgress, scan};
 use djane_library::settings::{Paths, Settings};
-use djane_library::{Library, Query, TrackMeta};
+use djane_library::{ArtistGroup, LETTERS, Library, Query, TrackMeta, letter_name};
+use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, Rect, RichText, Sense, Stroke,
-    pos2, vec2,
+    self, Align, Align2, Color32, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText,
+    Sense, Stroke, TextStyle, pos2, vec2,
 };
 
 use crate::app::clock;
 use crate::dialogs::Asked;
 
 const ROW_HEIGHT: f32 = 22.0;
+/// How far a track's name stands in from the left under its artist's
+/// heading: where the artist's name begins.
+const TRACK_INDENT: f32 = 20.0;
+/// The strip of letters beside the library list.
+const LETTER_STRIP_WIDTH: f32 = 14.0;
+/// The room a letter of the strip needs to be read. Where the list is too
+/// low for all of them, only every second or third is written.
+const LETTER_HEIGHT: f32 = 12.0;
+/// The background of an artist's heading in the library: a shade lighter
+/// than the panel, so that the headings show as bands down the list.
+const HEADING: Color32 = Color32::from_rgb(34, 38, 47);
 /// Colour of a tempo or key that goes with the deck that is playing.
 const FITS: Color32 = Color32::from_rgb(110, 210, 130);
 /// How often the playlists' files are checked for still being there.
@@ -152,6 +164,19 @@ struct ScanOutcome {
     index_error: Option<String>,
 }
 
+/// One line of the library list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    /// The heading of an artist: which of the groups.
+    Artist(usize),
+    /// A track under its artist's heading: its place in the library.
+    Track(usize),
+    /// The only track a search found of its artist: heading and track in
+    /// one line, so that a search that finds one track each of many
+    /// artists does not take two rows for each.
+    Only(usize),
+}
+
 pub struct Browser {
     paths: Paths,
     settings: Settings,
@@ -168,6 +193,21 @@ pub struct Browser {
     query: String,
     /// Indices into the library matching `query`.
     results: Vec<usize>,
+    /// The results taken apart by artist.
+    groups: Vec<ArtistGroup>,
+    /// The lines of the list: a heading per artist, and under it the
+    /// artist's tracks, unless they are folded away.
+    rows: Vec<Row>,
+    /// Per group, the row of its heading.
+    group_rows: Vec<usize>,
+    /// Per letter of the strip beside the list, the row of the first
+    /// artist filed under it.
+    letter_rows: [Option<usize>; LETTERS],
+    /// Only the artists are listed, not their tracks.
+    folded: bool,
+    /// Artists (their [`ArtistGroup::key`]) that are the other way round:
+    /// opened in a folded list, or folded away in an open one.
+    turned: HashSet<String>,
     /// Whether `results` needs working out again: the library, the query,
     /// or what is known about the tracks has changed.
     results_stale: bool,
@@ -175,9 +215,14 @@ pub struct Browser {
     focus_search: bool,
     /// Set when the library has been replaced, until the app has taken note.
     library_changed: bool,
-    /// Which row of `results` the keyboard is on.
+    /// Which of `rows` the keyboard is on.
     selected: usize,
     scroll_to_selected: bool,
+    /// Bring this row to the top of the list in the next frame.
+    scroll_to_row: Option<usize>,
+    /// The first row in view and how many rows fit, as of the last frame.
+    top_row: usize,
+    rows_in_view: usize,
     pub playlists: [PlaylistUi; 2],
     /// Playlist entries whose file is not there (a drive not plugged in, a
     /// file moved away), as of the last check.
@@ -236,11 +281,20 @@ impl Browser {
             scan: None,
             query: String::new(),
             results: Vec::new(),
+            groups: Vec::new(),
+            rows: Vec::new(),
+            group_rows: Vec::new(),
+            letter_rows: [None; LETTERS],
+            folded: false,
+            turned: HashSet::new(),
             results_stale: true,
             focus_search: false,
             library_changed: false,
             selected: 0,
             scroll_to_selected: false,
+            scroll_to_row: None,
+            top_row: 0,
+            rows_in_view: 0,
             playlists,
             missing: HashSet::new(),
             missing_checked: None,
@@ -296,9 +350,140 @@ impl Browser {
                 }
             });
         }
+        self.groups = self.library.artist_groups(&results);
         self.results = results;
         self.results_stale = false;
-        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        self.lay_out_rows();
+    }
+
+    /// Whether something is being searched for. The results of a search
+    /// are shown in full: nothing of them is folded away.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Whether the tracks of a group are listed under its heading.
+    fn is_open(&self, group: usize) -> bool {
+        self.searching()
+            || self.groups.get(group).is_some_and(|g| self.folded == self.turned.contains(&g.key))
+    }
+
+    /// Work out the lines of the list from the groups and from what is
+    /// folded away.
+    fn lay_out_rows(&mut self) {
+        let mut rows = Vec::with_capacity(self.results.len() + self.groups.len());
+        let mut group_rows = Vec::with_capacity(self.groups.len());
+        let mut letter_rows = [None; LETTERS];
+        for (index, group) in self.groups.iter().enumerate() {
+            group_rows.push(rows.len());
+            if let Some(first) = letter_rows.get_mut(group.letter) {
+                first.get_or_insert(rows.len());
+            }
+            let tracks = self.results.get(group.results.clone()).unwrap_or_default();
+            if let (true, &[only]) = (self.searching(), tracks) {
+                rows.push(Row::Only(only));
+                continue;
+            }
+            rows.push(Row::Artist(index));
+            if self.is_open(index) {
+                rows.extend(tracks.iter().map(|&track| Row::Track(track)));
+            }
+        }
+        self.rows = rows;
+        self.group_rows = group_rows;
+        self.letter_rows = letter_rows;
+        self.selected = self.selectable_near(self.selected);
+    }
+
+    /// Whether the keyboard can be on a row: on a track, and on the
+    /// heading of an artist whose tracks are folded away.
+    fn can_select(&self, row: usize) -> bool {
+        match self.rows.get(row) {
+            Some(Row::Track(_) | Row::Only(_)) => true,
+            Some(Row::Artist(group)) => !self.is_open(*group),
+            None => false,
+        }
+    }
+
+    /// The row nearest to `row` that the keyboard can be on: that row or
+    /// one after it, else one before it.
+    fn selectable_near(&self, row: usize) -> usize {
+        let row = row.min(self.rows.len().saturating_sub(1));
+        (row..self.rows.len())
+            .find(|&r| self.can_select(r))
+            .or_else(|| (0..row).rev().find(|&r| self.can_select(r)))
+            .unwrap_or(0)
+    }
+
+    /// Move the keyboard's row by so many rows, past the headings it
+    /// cannot be on; as far as the list goes if that is less.
+    fn move_selection(&mut self, by: isize) {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return;
+        };
+        let target = self.selected.saturating_add_signed(by).min(last);
+        let mut onwards = target..=last;
+        let mut back = (0..=target).rev();
+        let found = if by >= 0 {
+            onwards.find(|&r| self.can_select(r)).or_else(|| back.find(|&r| self.can_select(r)))
+        } else {
+            back.find(|&r| self.can_select(r)).or_else(|| onwards.find(|&r| self.can_select(r)))
+        };
+        if let Some(row) = found {
+            self.selected = row;
+        }
+        self.scroll_to_selected = true;
+    }
+
+    /// The group a row belongs to: the one whose heading it is or is under.
+    fn group_of(&self, row: usize) -> Option<usize> {
+        self.group_rows.partition_point(|&heading| heading <= row).checked_sub(1)
+    }
+
+    /// Fold an artist's tracks away, or bring them back. The keyboard goes
+    /// to the heading, or to the first of the tracks.
+    fn turn(&mut self, group: usize) {
+        let Some(key) = self.groups.get(group).map(|g| g.key.clone()) else {
+            return;
+        };
+        if self.searching() {
+            return;
+        }
+        if !self.turned.remove(&key) {
+            self.turned.insert(key);
+        }
+        self.lay_out_rows();
+        if let Some(&heading) = self.group_rows.get(group) {
+            self.selected = self.selectable_near(heading);
+        }
+    }
+
+    /// List only the artists, or all their tracks again. The list stays
+    /// with the artist it is at.
+    fn set_folded(&mut self, folded: bool) {
+        let at = self.group_of(self.top_row);
+        self.folded = folded;
+        self.turned.clear();
+        self.lay_out_rows();
+        if let Some(&heading) = at.and_then(|group| self.group_rows.get(group)) {
+            self.jump_to(heading);
+        }
+    }
+
+    /// Bring a row to the top of the list, and the keyboard with it.
+    fn jump_to(&mut self, row: usize) {
+        self.scroll_to_row = Some(row);
+        self.selected = self.selectable_near(row);
+    }
+
+    /// The row the strip of letters goes to for a letter: that of the
+    /// first artist under it, or under the next letter that has artists,
+    /// or under the last one before.
+    fn row_of_letter(&self, letter: usize) -> Option<usize> {
+        let letter = letter.min(LETTERS - 1);
+        (letter..LETTERS)
+            .find_map(|l| self.letter_rows[l])
+            .or_else(|| (0..letter).rev().find_map(|l| self.letter_rows[l]))
     }
 
     fn start_scan(&mut self, root: PathBuf, ctx: &egui::Context) {
@@ -568,6 +753,7 @@ impl Browser {
             ui.set_height(ui.available_height());
 
             ui.horizontal(|ui| {
+                self.fold_button(ui);
                 ui.label(RichText::new("Library").strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Folder…").on_hover_text("Choose the music folder").clicked() {
@@ -582,7 +768,11 @@ impl Browser {
                     {
                         self.start_scan(root, ui.ctx());
                     }
-                    ui.weak(format!("{} of {}", self.results.len(), self.library.len()));
+                    ui.weak(found_of(self.results.len(), self.library.len())).on_hover_text(format!(
+                        "{} tracks by {} artists",
+                        grouped(self.results.len()),
+                        grouped(self.groups.len())
+                    ));
                     if ui
                         .add_enabled(!self.library.is_empty(), egui::Button::new("Analyse all"))
                         .on_hover_text(
@@ -604,6 +794,32 @@ impl Browser {
             ui.separator();
             self.result_rows(ui, view, requests);
         });
+    }
+
+    /// The mark in front of the panel's title: lists only the artists, or
+    /// all their tracks again.
+    fn fold_button(&mut self, ui: &mut egui::Ui) {
+        let searching = self.searching();
+        let (rect, response) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::click());
+        let colour = if searching {
+            ui.visuals().weak_text_color().gamma_multiply(0.5)
+        } else if response.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        paint_fold_mark(ui.painter(), rect.center(), !self.folded || searching, colour);
+        let clicked = response.clicked();
+        response.on_hover_text(if searching {
+            "What a search finds is listed in full: clear the search to list only the artists"
+        } else if self.folded {
+            "List all tracks again"
+        } else {
+            "List only the artists; click one to see its tracks"
+        });
+        if clicked && !searching {
+            self.set_folded(!self.folded);
+        }
     }
 
     fn search_field(&mut self, ui: &mut egui::Ui, view: &View) {
@@ -632,29 +848,55 @@ impl Browser {
 
         // With the cursor in the field: arrows move through the results,
         // Enter adds the selected track to playlist A, Shift+Enter to B.
+        // On an artist whose tracks are folded away, Enter brings them
+        // back.
         let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if entered {
             let deck = if ui.input(|i| i.modifiers.shift) { 1 } else { 0 };
             if let Some(path) = self.selected_path() {
                 self.add_to_playlist(deck, path);
+            } else if let Some(Row::Artist(group)) = self.rows.get(self.selected).copied() {
+                self.turn(group);
+                self.scroll_to_selected = true;
             }
             response.request_focus();
         }
-        if response.has_focus() && !self.results.is_empty() {
-            let last = self.results.len() - 1;
-            if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                self.selected = (self.selected + 1).min(last);
-                self.scroll_to_selected = true;
+        if response.has_focus() {
+            let pressed = |key: Key| ui.input(|i| i.key_pressed(key));
+            // A page is what is in view, less the artist kept at the top
+            // and a row to see where one came from.
+            let page = self.rows_in_view.saturating_sub(2).max(1) as isize;
+            let mut by = None;
+            for (key, rows) in [
+                (Key::ArrowDown, 1),
+                (Key::ArrowUp, -1),
+                (Key::PageDown, page),
+                (Key::PageUp, -page),
+            ] {
+                if pressed(key) {
+                    by = Some(rows);
+                }
             }
-            if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                self.selected = self.selected.saturating_sub(1);
-                self.scroll_to_selected = true;
+            // Home and End are the text's while there is some to move in.
+            if self.query.is_empty() {
+                if pressed(Key::Home) {
+                    by = Some(isize::MIN);
+                }
+                if pressed(Key::End) {
+                    by = Some(isize::MAX);
+                }
+            }
+            if let Some(by) = by {
+                self.move_selection(by);
             }
         }
     }
 
+    /// The track the keyboard is on, if it is on one.
     fn selected_path(&self) -> Option<PathBuf> {
-        let index = *self.results.get(self.selected)?;
+        let (Row::Track(index) | Row::Only(index)) = *self.rows.get(self.selected)? else {
+            return None;
+        };
         Some(self.library.get(index)?.path.clone())
     }
 
@@ -716,21 +958,55 @@ impl Browser {
         }
     }
 
+    /// The list, and the strip of letters beside it.
     fn result_rows(&mut self, ui: &mut egui::Ui, view: &View, requests: &mut Vec<Request>) {
+        let (width, height) = (ui.available_width(), ui.available_height());
+        ui.horizontal_top(|ui| {
+            // The strip stands close to the list's scroll bar.
+            let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 3.0);
+            let list = vec2((width - LETTER_STRIP_WIDTH - 3.0).max(0.0), height);
+            ui.allocate_ui_with_layout(list, Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                self.list(ui, view, requests);
+            });
+            self.letter_strip(ui, height);
+        });
+    }
+
+    fn list(&mut self, ui: &mut egui::Ui, view: &View, requests: &mut Vec<Request>) {
         let row_pitch = ROW_HEIGHT + ui.spacing().item_spacing.y;
         let mut area =
             egui::ScrollArea::vertical().id_salt("library-rows").auto_shrink([false, false]);
-        if std::mem::take(&mut self.scroll_to_selected) {
+        let to_selected = std::mem::take(&mut self.scroll_to_selected);
+        if let Some(row) = self.scroll_to_row.take() {
+            area = area.vertical_scroll_offset(row as f32 * row_pitch);
+        } else if to_selected {
             // Keep the selected row a few rows below the top.
             let offset = (self.selected as f32 - 3.0).max(0.0) * row_pitch;
             area = area.vertical_scroll_offset(offset);
         }
 
+        let columns = Columns::of(ui);
         let mut add: Option<(usize, PathBuf)> = None;
         let mut select: Option<usize> = None;
-        area.show_rows(ui, ROW_HEIGHT, self.results.len(), |ui, rows| {
+        let mut turn: Option<usize> = None;
+        let output = area.show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, rows| {
             for row in rows {
-                let Some(meta) = self.library.get(self.results[row]) else {
+                let (index, only) = match self.rows[row] {
+                    Row::Artist(group) => {
+                        let size = vec2(ui.available_width(), ROW_HEIGHT);
+                        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                        let state = (row == self.selected, response.hovered());
+                        self.paint_heading(ui, ui.painter(), rect, group, state);
+                        if response.clicked() {
+                            turn = Some(group);
+                        }
+                        continue;
+                    }
+                    Row::Track(index) => (index, false),
+                    Row::Only(index) => (index, true),
+                };
+                let Some(meta) = self.library.get(index) else {
                     continue;
                 };
                 let previewing = view.audition.as_ref().is_some_and(|a| a.path == meta.path);
@@ -756,19 +1032,70 @@ impl Browser {
                     {
                         requests.push(Request::Audition(meta.path.clone()));
                     }
-                    ui.weak(short_clock(meta.duration_s));
-                    facts_labels(ui, (view.facts)(&meta.path), view.reference.as_ref());
-                    name_label(ui, RichText::new(meta.display_name()))
+                    let weak = ui.visuals().weak_text_color();
+                    let length = short_clock(meta.duration_s);
+                    let facts = (view.facts)(&meta.path);
+                    figures(ui, &columns, &length, facts, view.reference.as_ref());
+
+                    // The artist is in the heading above: the title, and
+                    // after it, more quietly, the album. A track that has
+                    // no heading above it has the artist in front.
+                    let font = TextStyle::Body.resolve(ui.style());
+                    let mut name = LayoutJob::default();
+                    let title = TextFormat::simple(font.clone(), ui.visuals().text_color());
+                    if only && !meta.artist.is_empty() {
+                        let artist = TextFormat::simple(font.clone(), ui.visuals().strong_text_color());
+                        name.append(&meta.artist, 0.0, artist);
+                        name.append(" – ", 0.0, title.clone());
+                    }
+                    name.append(&meta.title_or_file_name(), 0.0, title);
+                    if !meta.album.is_empty() {
+                        name.append(&meta.album, 10.0, TextFormat::simple(font, weak));
+                    }
+                    name_label(ui, name, TRACK_INDENT)
                 });
                 if inner.inner.clicked() {
                     select = Some(row);
                 }
                 inner.inner.dnd_set_drag_payload(DragItem::Track(meta.path.clone()));
+                let rect = inner.response.rect;
                 if row == self.selected {
-                    fill_background(ui, background, inner.response.rect, ui.visuals().selection.bg_fill);
+                    fill_background(ui, background, rect, ui.visuals().selection.bg_fill);
+                } else if only {
+                    // The band of a heading: it is the artist's.
+                    ui.painter().set(background, egui::Shape::rect_filled(rect, 3.0, HEADING));
                 }
             }
         });
+
+        // Where the list is, for the strip of letters and the keyboard.
+        let (inner, offset) = (output.inner_rect, output.state.offset.y);
+        self.top_row = (offset / row_pitch).floor().max(0.0) as usize;
+        self.rows_in_view = (inner.height() / row_pitch).floor().max(0.0) as usize;
+
+        // The artist whose tracks are at the top of the list stays there
+        // as a heading while its tracks go by underneath, until the next
+        // artist's heading arrives and pushes it out.
+        if offset > 0.0
+            && let Some(group) = self.group_of(self.top_row)
+            && let Some(Row::Artist(_)) = self.group_rows.get(group).and_then(|&row| self.rows.get(row))
+        {
+            let mut top = inner.top();
+            if let Some(&next) = self.group_rows.get(group + 1) {
+                top = top.min(inner.top() + (next as f32 - 1.0) * row_pitch - offset);
+            }
+            let rect = Rect::from_min_size(pos2(inner.left(), top), vec2(inner.width(), ROW_HEIGHT));
+            let response =
+                ui.interact(rect.intersect(inner), ui.id().with("artist-at-the-top"), Sense::click());
+            let painter = ui.painter_at(inner.expand2(vec2(3.0, 0.0)));
+            // Nothing of the rows underneath shows through.
+            let cover = Rect::from_min_max(pos2(inner.left() - 3.0, inner.top()), rect.max);
+            painter.rect_filled(cover, 0.0, crate::theme::CARD);
+            self.paint_heading(ui, &painter, rect, group, (false, response.hovered()));
+            if response.clicked() {
+                turn = Some(group);
+            }
+        }
 
         if let Some(row) = select {
             self.selected = row;
@@ -776,6 +1103,121 @@ impl Browser {
         if let Some((deck, path)) = add {
             self.add_to_playlist(deck, path);
         }
+        if let Some(group) = turn {
+            self.turn(group);
+            // A heading that was not at the top stays where it is. One
+            // that was kept there has its own place further up: go to it.
+            if let Some(&heading) = self.group_rows.get(group)
+                && heading < self.top_row
+            {
+                self.scroll_to_row = Some(heading);
+            }
+        }
+    }
+
+    /// An artist's heading: the mark that says whether the tracks are
+    /// listed, the name, and how many tracks of the artist there are (in
+    /// what the search found). `state` is whether the keyboard is on it and
+    /// whether the pointer is.
+    fn paint_heading(
+        &self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        rect: Rect,
+        group: usize,
+        (selected, hovered): (bool, bool),
+    ) {
+        let Some(artist) = self.groups.get(group) else {
+            return;
+        };
+        let visuals = ui.visuals();
+        let can_fold = !self.searching();
+        let fill = if selected {
+            visuals.selection.bg_fill
+        } else if hovered && can_fold {
+            visuals.widgets.hovered.bg_fill
+        } else {
+            HEADING
+        };
+        painter.rect_filled(rect, 3.0, fill);
+        if can_fold {
+            let mark = pos2(rect.left() + 10.0, rect.center().y);
+            paint_fold_mark(painter, mark, self.is_open(group), visuals.text_color());
+        }
+
+        let count = painter.text(
+            pos2(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            grouped(artist.results.len()),
+            TextStyle::Small.resolve(ui.style()),
+            visuals.weak_text_color(),
+        );
+        let (name, colour) = if artist.name.is_empty() {
+            ("No artist tag", visuals.weak_text_color())
+        } else {
+            (artist.name.as_str(), visuals.strong_text_color())
+        };
+        let left = rect.left() + TRACK_INDENT;
+        let font = TextStyle::Body.resolve(ui.style());
+        let mut job = LayoutJob::simple_singleline(name.to_owned(), font, colour);
+        job.wrap = TextWrapping::truncate_at_width((count.left() - 8.0 - left).max(0.0));
+        let galley = painter.layout_job(job);
+        painter.galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, colour);
+    }
+
+    /// The strip of letters beside the list: `#`, then A to Z. A click or
+    /// a drag along it brings the first artist under a letter to the top
+    /// of the list, and the letter the list is at is marked.
+    fn letter_strip(&mut self, ui: &mut egui::Ui, height: f32) {
+        let size = vec2(LETTER_STRIP_WIDTH, height.max(0.0));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        if rect.height() < LETTER_HEIGHT {
+            return;
+        }
+        let step = rect.height() / LETTERS as f32;
+        // Where they do not all fit, every second or third letter is
+        // written, from A on, and the others are dots.
+        let every = (LETTER_HEIGHT / step).ceil().max(1.0) as usize;
+        let at = self.group_of(self.top_row).and_then(|g| self.groups.get(g)).map(|g| g.letter);
+        let visuals = ui.visuals();
+        let font = TextStyle::Small.resolve(ui.style());
+        let painter = ui.painter();
+        for letter in 0..LETTERS {
+            let centre = pos2(rect.center().x, rect.top() + (letter as f32 + 0.5) * step);
+            let here = at == Some(letter);
+            // The letter the list is at is always written, and so that it
+            // can be read its neighbours are not.
+            let beside = at.is_some_and(|at| at.abs_diff(letter) == 1);
+            let written = every == 1 || here || (letter % every == 1 % every && !beside);
+            let colour = if here {
+                visuals.strong_text_color()
+            } else if self.letter_rows[letter].is_some() {
+                visuals.text_color()
+            } else {
+                // No artist under this letter (in what the search found).
+                visuals.weak_text_color().gamma_multiply(0.5)
+            };
+            if here {
+                let mark = Rect::from_center_size(centre, vec2(rect.width(), step.max(LETTER_HEIGHT + 1.0)));
+                painter.rect_filled(mark, 3.0, visuals.selection.bg_fill);
+            }
+            if written {
+                painter.text(centre, Align2::CENTER_CENTER, letter_name(letter), font.clone(), colour);
+            } else {
+                painter.circle_filled(centre, 1.0, colour);
+            }
+        }
+
+        let pressed = response.is_pointer_button_down_on() || response.clicked();
+        if pressed && let Some(pointer) = response.interact_pointer_pos() {
+            let letter = ((pointer.y - rect.top()) / step).floor().max(0.0) as usize;
+            if let Some(row) = self.row_of_letter(letter) {
+                self.jump_to(row);
+            }
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Go to the artists under a letter: click, or drag along");
     }
 
     fn playlist_panel(
@@ -869,6 +1311,7 @@ impl Browser {
         let next = self.playlists[index].list.next_index();
         let free = !view.deck_playing[index];
         let mut load: Option<usize> = None;
+        let columns = Columns::of(ui);
 
         let entries = self.playlists[index].list.entries().iter().enumerate();
         for (row, path) in entries.skip(rows.start).take(rows.len()) {
@@ -896,8 +1339,8 @@ impl Browser {
                 {
                     load = Some(row);
                 }
-                ui.weak(self.duration_of(path).map(short_clock).unwrap_or_default());
-                facts_labels(ui, (view.facts)(path), view.reference.as_ref());
+                let length = self.duration_of(path).map(short_clock).unwrap_or_default();
+                figures(ui, &columns, &length, (view.facts)(path), view.reference.as_ref());
 
                 let mut name = RichText::new(format!("{}  {}", row + 1, self.name_of(path)));
                 if current == Some(row) {
@@ -905,7 +1348,7 @@ impl Browser {
                 } else if self.missing.contains(path) {
                     name = name.strikethrough().weak();
                 }
-                name_label(ui, name)
+                name_label(ui, name, 0.0)
             });
 
             let label = inner.inner;
@@ -1042,10 +1485,12 @@ fn row_layout<R>(
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), contents)
 }
 
-/// The name in a row: fills the remaining width, cut short with an ellipsis
-/// if needed, and reacts to clicks and drags.
-fn name_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
+/// The name in a row: fills the remaining width, `indent` in from the
+/// left, cut short with an ellipsis if needed, and reacts to clicks and
+/// drags.
+fn name_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, indent: f32) -> egui::Response {
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(indent);
         let label =
             egui::Label::new(text).truncate().selectable(false).sense(Sense::click_and_drag());
         let response = ui.add(label);
@@ -1056,27 +1501,139 @@ fn name_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
     .inner
 }
 
-/// Tempo and key of a row, coloured where they go with what is playing.
-/// The row is laid out from the right, so the key comes first.
-fn facts_labels(ui: &mut egui::Ui, facts: TrackFacts, reference: Option<&Reference>) {
-    match facts {
-        TrackFacts::Analysing => {
-            ui.weak(RichText::new("analysing…").italics());
-        }
-        TrackFacts::Known { bpm, key } => {
-            if let Some(key) = key {
-                let fits = reference.is_some_and(|r| r.key_fits(&key));
-                let text = RichText::new(key);
-                ui.label(if fits { text.color(FITS) } else { text });
-            }
-            if let Some(bpm) = bpm {
-                let fits = reference.is_some_and(|r| r.tempo_fits(bpm));
-                let text = RichText::new(format!("{bpm:.1}"));
-                ui.label(if fits { text.color(FITS) } else { text });
-            }
-        }
-        TrackFacts::Unknown => {}
+/// How wide the columns of figures in a row are: tempo, key and length
+/// each have their place whatever is in them, so that they stand under
+/// one another down the list.
+#[derive(Clone, Copy, Debug)]
+struct Columns {
+    tempo: f32,
+    key: f32,
+    time: f32,
+}
+
+impl Columns {
+    fn of(ui: &egui::Ui) -> Columns {
+        let font = TextStyle::Body.resolve(ui.style());
+        let width = |widest: &str| {
+            ui.painter().layout_no_wrap(widest.to_owned(), font.clone(), Color32::WHITE).size().x.ceil()
+        };
+        Columns { tempo: width("888.8"), key: width("10B"), time: width("88:88") }
     }
+}
+
+/// What stands in the columns of one row, from the right: the text, its
+/// colour, and whether it is set in italics. `None` where the row has
+/// nothing more to show: a column left empty at the end is not kept free,
+/// its room goes to the track's name.
+type Figures = [Option<(String, Color32, bool)>; 3];
+
+/// Work out a row's length, key and tempo for their columns, coloured
+/// where they go with what is playing.
+fn figures_of(
+    visuals: &egui::Visuals,
+    length: &str,
+    facts: TrackFacts,
+    reference: Option<&Reference>,
+) -> Figures {
+    let colour = |fits: bool| if fits { FITS } else { visuals.text_color() };
+    let (key, tempo) = match facts {
+        TrackFacts::Known { bpm, key } => {
+            let key = key.unwrap_or_default();
+            let key_fits = reference.is_some_and(|r| r.key_fits(&key));
+            let tempo_fits = bpm.is_some_and(|bpm| reference.is_some_and(|r| r.tempo_fits(bpm)));
+            let tempo = bpm.map(|bpm| format!("{bpm:.1}")).unwrap_or_default();
+            ((key, colour(key_fits), false), (tempo, colour(tempo_fits), false))
+        }
+        // In the place of both, which `figures` gives it.
+        TrackFacts::Analysing => {
+            let word = ("analysing…".to_owned(), visuals.weak_text_color(), true);
+            (word, Default::default())
+        }
+        TrackFacts::Unknown => Default::default(),
+    };
+    let mut all = [Some((length.to_owned(), visuals.weak_text_color(), false)), Some(key), Some(tempo)];
+    // From the left, drop what is empty, up to the first that is not.
+    for figure in all.iter_mut().rev() {
+        if figure.as_ref().is_some_and(|(text, ..)| !text.is_empty()) {
+            break;
+        }
+        *figure = None;
+    }
+    all
+}
+
+/// The figures of a row, each in its column: length, key and tempo. The
+/// row is laid out from the right, so the length comes first.
+fn figures(
+    ui: &mut egui::Ui,
+    columns: &Columns,
+    length: &str,
+    facts: TrackFacts,
+    reference: Option<&Reference>,
+) {
+    let analysing = matches!(facts, TrackFacts::Analysing);
+    let [length, key, tempo] = figures_of(ui.visuals(), length, facts, reference);
+    if let Some((text, colour, italics)) = length {
+        figure(ui, columns.time, &text, colour, italics);
+    }
+    if analysing {
+        // One word in the place of key and tempo.
+        if let Some((text, colour, italics)) = key {
+            let both = columns.key + ui.spacing().item_spacing.x + columns.tempo;
+            figure(ui, both, &text, colour, italics);
+        }
+        return;
+    }
+    for (width, cell) in [(columns.key, key), (columns.tempo, tempo)] {
+        if let Some((text, colour, italics)) = cell {
+            figure(ui, width, &text, colour, italics);
+        }
+    }
+}
+
+/// One figure of a row, in a column of the given width, set against the
+/// column's right-hand edge. Empty text leaves the column empty.
+fn figure(ui: &mut egui::Ui, width: f32, text: &str, colour: Color32, italics: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+    if text.is_empty() {
+        return;
+    }
+    let font = TextStyle::Body.resolve(ui.style());
+    let format = TextFormat { italics, ..TextFormat::simple(font, colour) };
+    let galley = ui.painter().layout_job(LayoutJob::single_section(text.to_owned(), format));
+    let place = pos2(rect.right() - galley.size().x, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(place, galley, colour);
+}
+
+/// The mark that says whether something is folded away: a small triangle,
+/// pointing down at what is listed, or to the right at what is not.
+fn paint_fold_mark(painter: &egui::Painter, centre: Pos2, open: bool, colour: Color32) {
+    let (long, short) = (4.5, 3.0);
+    let points = if open {
+        vec![centre + vec2(-long, -short), centre + vec2(long, -short), centre + vec2(0.0, short)]
+    } else {
+        vec![centre + vec2(-short, -long), centre + vec2(short, 0.0), centre + vec2(-short, long)]
+    };
+    painter.add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
+}
+
+/// A count with its thousands set apart: 23,475.
+fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (place, digit) in digits.chars().enumerate() {
+        if place > 0 && (digits.len() - place).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// How many tracks the search found, and of how many: "312 of 23,475",
+/// or just "23,475" when nothing is left out.
+fn found_of(found: usize, all: usize) -> String {
+    if found == all { grouped(all) } else { format!("{} of {}", grouped(found), grouped(all)) }
 }
 
 /// Reserve a place in the paint order for a row's background, to be filled
@@ -1145,14 +1702,40 @@ mod tests {
         modifiers: Modifiers,
         events: Vec<egui::Event>,
     ) -> Vec<Request> {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 420.0))),
+        frame_of_height(ctx, browser, 420.0, modifiers, events)
+    }
+
+    /// The same in a window of a height of one's choosing: a low one has
+    /// room for a few rows only, so that even a small list scrolls.
+    fn frame_of_height(
+        ctx: &egui::Context,
+        browser: &mut Browser,
+        height: f32,
+        modifiers: Modifiers,
+        events: Vec<egui::Event>,
+    ) -> Vec<Request> {
+        let view = quiet_view();
+        let mut requests = Vec::new();
+        let _ = ctx.run_ui(screen(height, modifiers, events), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| requests.extend(browser.ui(ui, &view)));
+        });
+        requests
+    }
+
+    /// What a window of the given height hands the browser for one frame.
+    fn screen(height: f32, modifiers: Modifiers, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, height))),
             focused: true,
             modifiers,
             events,
             ..Default::default()
-        };
-        let view = View {
+        }
+    }
+
+    /// Nothing playing, nothing previewed, nothing known about any track.
+    fn quiet_view() -> View<'static> {
+        View {
             audition: None,
             audition_loading: None,
             cue_available: true,
@@ -1160,12 +1743,29 @@ mod tests {
             deck_colours: [Color32::LIGHT_BLUE, Color32::GOLD],
             facts: &|_| TrackFacts::Unknown,
             reference: None,
-        };
-        let mut requests = Vec::new();
-        let _ = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| requests.extend(browser.ui(ui, &view)));
-        });
-        requests
+        }
+    }
+
+    /// The name of the track the keyboard is on, if it is on a track.
+    fn selected_name(browser: &Browser) -> Option<String> {
+        browser.selected_path().map(|path| browser.name_of(&path))
+    }
+
+    /// The list as it stands, a line per row: artists' headings with the
+    /// number of their tracks, and tracks set in under them.
+    fn listed(browser: &Browser) -> Vec<String> {
+        browser
+            .rows
+            .iter()
+            .map(|row| match *row {
+                Row::Artist(group) => {
+                    let group = &browser.groups[group];
+                    format!("{} ({})", group.name, group.results.len())
+                }
+                Row::Track(index) => format!("  {}", browser.library.get(index).unwrap().title_or_file_name()),
+                Row::Only(index) => browser.library.get(index).unwrap().display_name(),
+            })
+            .collect()
     }
 
     fn key(key: Key, modifiers: Modifiers) -> egui::Event {
@@ -1372,17 +1972,227 @@ mod tests {
         // The frame in which the ⌘ and F keys come back up. (The field keeps
         // the arrow keys to itself only from its second focused frame on.)
         frame(&ctx, &mut b, Modifiers::NONE, vec![]);
-        assert_eq!((b.results.len(), b.selected), (3, 0));
+        // The keyboard starts on the first track, not on its heading.
+        assert_eq!(b.results.len(), 3);
+        assert_eq!(selected_name(&b).as_deref(), Some("untagged file"));
 
+        // The arrows go from track to track, past the artists' headings.
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
         frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
         frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
-        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowDown, Modifiers::NONE)]);
-        assert_eq!(b.selected, 2, "stops at the last row");
+        assert_eq!(selected_name(&b).as_deref(), Some("New Order – Blue Monday"), "stops at the last row");
         frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::ArrowUp, Modifiers::NONE)]);
-        assert_eq!(b.selected, 1);
+        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
 
         frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
         assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu"]);
+
+        // Home and End go to the ends of the list, Page Up and Down by
+        // what is in view (here: all of it).
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Home, Modifiers::NONE)]);
+        assert_eq!(selected_name(&b).as_deref(), Some("untagged file"));
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::End, Modifiers::NONE)]);
+        assert_eq!(selected_name(&b).as_deref(), Some("New Order – Blue Monday"));
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::PageUp, Modifiers::NONE)]);
+        assert_eq!(selected_name(&b).as_deref(), Some("untagged file"));
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::PageDown, Modifiers::NONE)]);
+        assert_eq!(selected_name(&b).as_deref(), Some("New Order – Blue Monday"));
+        // With a search typed, Home and End are for moving in its text.
+        frame(&ctx, &mut b, Modifiers::NONE, vec![egui::Event::Text("e".into())]);
+        assert_eq!(b.results.len(), 3, "every track has an e in its name or its folder's");
+        assert_eq!(selected_name(&b).as_deref(), Some("untagged file"));
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::End, Modifiers::NONE)]);
+        assert_eq!(selected_name(&b).as_deref(), Some("untagged file"));
+    }
+
+    #[test]
+    fn the_library_is_listed_under_its_artists() {
+        let (mut b, ctx, _paths) = browser("artists");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        // (The tracks without an artist tag come first, under a heading
+        // that has no artist's name.)
+        let open =
+            [" (1)", "  untagged file", "Beyoncé (1)", "  Déjà Vu", "New Order (1)", "  Blue Monday"];
+        assert_eq!(listed(&b), open);
+
+        // One artist's tracks folded away, by a click on its heading: the
+        // keyboard is on the heading, and Enter brings the tracks back.
+        b.turn(1);
+        assert_eq!(listed(&b), [" (1)", "  untagged file", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
+        assert_eq!((b.selected, selected_name(&b)), (2, None));
+        frame(&ctx, &mut b, Modifiers::COMMAND, vec![key(Key::F, Modifiers::COMMAND)]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(listed(&b), open);
+        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
+        assert!(names(&b, 0).is_empty(), "Enter on a heading adds nothing to a playlist");
+
+        // Only the artists: every heading can be gone to, and opened.
+        b.set_folded(true);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)"]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::End, Modifiers::NONE)]);
+        assert_eq!(b.selected, 2);
+        b.turn(2);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
+        assert_eq!(selected_name(&b).as_deref(), Some("New Order – Blue Monday"));
+
+        // What a search finds is listed in full, whatever is folded away,
+        // and nothing of it folds. An artist of whom it finds one track
+        // has it in one line, without a heading of its own.
+        frame(&ctx, &mut b, Modifiers::NONE, vec![egui::Event::Text("deja".into())]);
+        assert_eq!(listed(&b), ["Beyoncé – Déjà Vu"]);
+        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
+        b.turn(0);
+        assert_eq!(listed(&b), ["Beyoncé – Déjà Vu"]);
+        frame(&ctx, &mut b, Modifiers::NONE, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(names(&b, 0), ["Beyoncé – Déjà Vu"]);
+        // With the search cleared, the list is folded as it was.
+        b.query.clear();
+        b.run_search(&|_| TrackFacts::Unknown);
+        assert_eq!(listed(&b), [" (1)", "Beyoncé (1)", "New Order (1)", "  Blue Monday"]);
+        b.set_folded(false);
+        assert_eq!(listed(&b), open);
+    }
+
+    #[test]
+    fn a_search_gives_a_heading_to_artists_with_several_tracks_only() {
+        let (mut b, ctx, _paths) = browser("search-rows");
+        let song = |artist: &str, title: &str, album: &str| TrackMeta {
+            path: PathBuf::from(format!("/music/{artist}/{album}/{title}.mp3")),
+            artist: artist.into(),
+            title: title.into(),
+            album: album.into(),
+            ..Default::default()
+        };
+        b.set_library(Library::new(
+            "/music".into(),
+            vec![
+                song("ABBA", "Waterloo", "Waterloo"),
+                song("ABBA", "Money, Money, Money", "Arrival"),
+                song("ABBA", "Dancing Queen", "Arrival"),
+                song("Björk", "Army of Me", "Post"),
+                song("Blondie", "Call Me", "Greatest"),
+            ],
+        ));
+        let found = |b: &mut Browser, query: &str| {
+            b.query = query.into();
+            b.run_search(&|_| TrackFacts::Unknown);
+            listed(b)
+        };
+        // Two of ABBA's under their heading, with the number found; one
+        // each of the others in a line of its own.
+        assert_eq!(
+            found(&mut b, "o"),
+            ["ABBA (2)", "  Money, Money, Money", "  Waterloo", "Björk – Army of Me", "Blondie – Call Me"]
+        );
+        assert_eq!(selected_name(&b).as_deref(), Some("ABBA – Money, Money, Money"));
+        b.move_selection(2);
+        assert_eq!(selected_name(&b).as_deref(), Some("Björk – Army of Me"));
+        // The strip of letters goes by these rows as well.
+        assert_eq!(b.row_of_letter(2), Some(3), "B is at Björk's line");
+        // It all draws, in a window where it scrolls too.
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        b.jump_to(3);
+        frame_of_height(&ctx, &mut b, 120.0, Modifiers::NONE, vec![]);
+        assert_eq!(selected_name(&b).as_deref(), Some("Björk – Army of Me"));
+        // By album: all of them in one go.
+        assert_eq!(found(&mut b, "arrival"), ["ABBA (2)", "  Dancing Queen", "  Money, Money, Money"]);
+        assert_eq!(found(&mut b, "call"), ["Blondie – Call Me"]);
+        // Without a search, every artist has a heading.
+        assert_eq!(found(&mut b, "").len(), 8);
+    }
+
+    #[test]
+    fn the_strip_of_letters_goes_to_the_first_artist_under_a_letter() {
+        let (mut b, ctx, _paths) = browser("letters");
+        frame(&ctx, &mut b, Modifiers::NONE, vec![]);
+        let letter = |name: char| (0..LETTERS).find(|&l| letter_name(l) == name).unwrap();
+        // No artist tag is under #, Beyoncé under B, New Order under N.
+        assert_eq!(b.row_of_letter(letter('#')), Some(0));
+        assert_eq!(b.row_of_letter(letter('B')), Some(2));
+        assert_eq!(b.row_of_letter(letter('N')), Some(4));
+        // A letter without artists stands for the next that has some, and
+        // after the last of them for that one.
+        assert_eq!(b.row_of_letter(letter('A')), Some(2));
+        assert_eq!(b.row_of_letter(letter('C')), Some(4));
+        assert_eq!(b.row_of_letter(letter('Z')), Some(4));
+
+        // In a window with room for a row or two the list scrolls: going
+        // to B brings Beyoncé's heading to the top, and the keyboard to
+        // her first track.
+        let low = 120.0;
+        frame_of_height(&ctx, &mut b, low, Modifiers::NONE, vec![]);
+        assert_eq!(b.top_row, 0);
+        assert!(b.rows_in_view < 4, "{} rows in view", b.rows_in_view);
+        b.jump_to(b.row_of_letter(letter('B')).unwrap());
+        frame_of_height(&ctx, &mut b, low, Modifiers::NONE, vec![]);
+        assert_eq!(b.top_row, 2);
+        assert_eq!(selected_name(&b).as_deref(), Some("Beyoncé – Déjà Vu"));
+        // A row further, the heading has gone by, and stays at the top:
+        // the list is still at Beyoncé.
+        b.scroll_to_row = Some(3);
+        frame_of_height(&ctx, &mut b, low, Modifiers::NONE, vec![]);
+        assert_eq!(b.top_row, 3);
+        assert_eq!(b.group_of(b.top_row).map(|g| b.groups[g].name.as_str()), Some("Beyoncé"));
+
+        // Folding the list keeps it at the artist it is at.
+        b.set_folded(true);
+        assert_eq!(b.scroll_to_row, Some(1));
+        frame_of_height(&ctx, &mut b, low, Modifiers::NONE, vec![]);
+        assert_eq!(b.rows.get(b.selected), Some(&Row::Artist(1)));
+
+        // Nothing found: nowhere to go, and nothing breaks.
+        b.query = "no such track".into();
+        b.run_search(&|_| TrackFacts::Unknown);
+        assert_eq!(b.row_of_letter(letter('B')), None);
+        b.move_selection(1);
+        frame_of_height(&ctx, &mut b, low, Modifiers::NONE, vec![]);
+        assert_eq!(selected_name(&b), None);
+    }
+
+    #[test]
+    fn figures_keep_their_columns_and_empty_ones_at_the_end_give_way() {
+        let visuals = egui::Visuals::dark();
+        let playing = Reference { bpm: 126.0, key: MusicalKey::from_camelot("8A"), range_percent: 8.0 };
+        let texts = |length: &str, facts: TrackFacts| -> Vec<Option<String>> {
+            let all = figures_of(&visuals, length, facts, Some(&playing));
+            all.into_iter().map(|figure| figure.map(|(text, ..)| text)).collect()
+        };
+        let known = |bpm: Option<f64>, key: Option<&str>| TrackFacts::Known { bpm, key: key.map(String::from) };
+        let some = |text: &str| Some(text.to_owned());
+
+        // From the right: length, key, tempo.
+        assert_eq!(texts("4:12", known(Some(125.96), Some("8A"))), [some("4:12"), some("8A"), some("126.0")]);
+        // Nothing known: the room of key and tempo goes to the name, and
+        // that of the length too where there is none.
+        assert_eq!(texts("4:12", TrackFacts::Unknown), [some("4:12"), None, None]);
+        assert_eq!(texts("", TrackFacts::Unknown), [None, None, None]);
+        assert_eq!(texts("4:12", known(None, None)), [some("4:12"), None, None]);
+        // A column that is empty with something to its left is kept, so
+        // that what is there stays in its place.
+        assert_eq!(texts("", known(Some(90.0), None)), [some(""), some(""), some("90.0")]);
+        assert_eq!(texts("", known(None, Some("3B"))), [some(""), some("3B"), None]);
+        assert_eq!(texts("4:12", TrackFacts::Analysing), [some("4:12"), some("analysing…"), None]);
+
+        // What goes with the playing deck is marked, each figure by itself.
+        let colours = |facts: TrackFacts| -> Vec<bool> {
+            let all = figures_of(&visuals, "4:12", facts, Some(&playing));
+            all.into_iter().map(|figure| figure.is_some_and(|(_, colour, _)| colour == FITS)).collect()
+        };
+        assert_eq!(colours(known(Some(124.0), Some("3B"))), [false, false, true]);
+        assert_eq!(colours(known(Some(90.0), Some("9A"))), [false, true, false]);
+    }
+
+    #[test]
+    fn counts_have_their_thousands_set_apart() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1,000");
+        assert_eq!(grouped(23475), "23,475");
+        assert_eq!(grouped(1234567), "1,234,567");
+        assert_eq!(found_of(23475, 23475), "23,475");
+        assert_eq!(found_of(312, 23475), "312 of 23,475");
     }
 
     #[test]
@@ -1433,7 +2243,14 @@ mod tests {
         assert_eq!(found(&mut b, "blue bpm:100-110"), [] as [&str; 0]);
         assert_eq!(found(&mut b, "bpm:").len(), 3, "a filter still being typed filters nothing");
         assert_eq!(found(&mut b, "").len(), 3);
-        let _ = ctx;
+        // Rows with every kind of fact draw: known, on its way, unknown.
+        b.add_to_playlist(0, track("new-order-blue-monday.mp3"));
+        for facts in [&facts as &dyn Fn(&Path) -> TrackFacts, &|_| TrackFacts::Analysing] {
+            let view = View { facts, ..quiet_view() };
+            let _ = ctx.run_ui(screen(420.0, Modifiers::NONE, vec![]), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| b.ui(ui, &view));
+            });
+        }
     }
 
     #[test]

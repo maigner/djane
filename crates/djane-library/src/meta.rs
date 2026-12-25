@@ -30,6 +30,13 @@ impl TrackMeta {
             _ => file_stem(&self.path),
         }
     }
+
+    /// The track's name where its artist is already said, as under the
+    /// artist's heading in the library: the title, or the file name
+    /// without its extension where there is no title tag.
+    pub fn title_or_file_name(&self) -> String {
+        if self.title.is_empty() { file_stem(&self.path) } else { self.title.clone() }
+    }
 }
 
 pub fn file_stem(path: &Path) -> String {

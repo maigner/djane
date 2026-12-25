@@ -1,6 +1,7 @@
 //! The library in memory, and searching it.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
@@ -97,11 +98,51 @@ impl Query {
     }
 }
 
+/// How many letters artists are filed under: one for everything that does
+/// not begin with a letter from A to Z, then the 26 letters.
+pub const LETTERS: usize = 27;
+
+/// The name of one of the [`LETTERS`]: `#`, then `A` to `Z`.
+pub fn letter_name(letter: usize) -> char {
+    match letter {
+        1..LETTERS => (b'A' + (letter - 1) as u8) as char,
+        _ => '#',
+    }
+}
+
+/// Which of the [`LETTERS`] a name is filed under, given the name as
+/// [`normalize`] leaves it: "Björk" under B, "2Pac" and no name at all
+/// under `#`.
+fn letter_of(normalized: &str) -> usize {
+    match normalized.chars().next() {
+        Some(c @ 'a'..='z') => 1 + (c as u8 - b'a') as usize,
+        _ => 0,
+    }
+}
+
+/// The tracks of one artist among the results of a search. They follow
+/// one another there, because the library is sorted by artist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtistGroup {
+    /// The artist as the first of the tracks has it; empty for the tracks
+    /// without an artist tag.
+    pub name: String,
+    /// The artist as [`normalize`] leaves it: what makes two tracks the
+    /// same artist's ("Beyoncé" and "BEYONCE" are one).
+    pub key: String,
+    /// Which of the [`LETTERS`] the artist is filed under.
+    pub letter: usize,
+    /// Which of the results are this artist's.
+    pub results: Range<usize>,
+}
+
 /// All tracks of the music folder, sorted for display and ready to search.
 #[derive(Default)]
 pub struct Library {
     root: PathBuf,
     tracks: Vec<TrackMeta>,
+    /// Per track, its artist as [`normalize`] leaves it.
+    artists: Vec<String>,
     /// Per track, the normalized text a search looks through.
     keys: Vec<String>,
     by_path: HashMap<PathBuf, usize>,
@@ -113,9 +154,10 @@ impl Library {
         tracks.sort_by_cached_key(|t| {
             (normalize(&t.artist), normalize(&t.display_name()), t.path.clone())
         });
+        let artists = tracks.iter().map(|t| normalize(&t.artist)).collect();
         let keys = tracks.iter().map(|t| search_key(&root, t)).collect();
         let by_path = tracks.iter().enumerate().map(|(i, t)| (t.path.clone(), i)).collect();
-        Library { root, tracks, keys, by_path }
+        Library { root, tracks, artists, keys, by_path }
     }
 
     pub fn root(&self) -> &Path {
@@ -156,6 +198,29 @@ impl Library {
             .filter(|(_, key)| words.iter().all(|w| key.contains(w)))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// The results of a [`search`](Self::search) taken apart by artist, in
+    /// the order they come in. Case and accents do not make two artists.
+    pub fn artist_groups(&self, results: &[usize]) -> Vec<ArtistGroup> {
+        let mut groups: Vec<ArtistGroup> = Vec::new();
+        for (at, &index) in results.iter().enumerate() {
+            let (Some(track), Some(key)) = (self.tracks.get(index), self.artists.get(index)) else {
+                continue;
+            };
+            match groups.last_mut() {
+                Some(group) if group.key == *key && group.results.end == at => {
+                    group.results.end = at + 1;
+                }
+                _ => groups.push(ArtistGroup {
+                    name: track.artist.clone(),
+                    key: key.clone(),
+                    letter: letter_of(key),
+                    results: at..at + 1,
+                }),
+            }
+        }
+        groups
     }
 }
 
@@ -228,6 +293,48 @@ mod tests {
                 "New Order – Blue Monday",
             ]
         );
+    }
+
+    #[test]
+    fn results_are_taken_apart_by_artist() {
+        let mut tracks = library().tracks().to_vec();
+        tracks.push(track("BEYONCE", "Halo", "", "/music/pop/halo.mp3"));
+        tracks.push(track("2Pac", "Changes", "", "/music/90s/changes.mp3"));
+        let lib = Library::new("/music".into(), tracks);
+
+        let all = lib.search("");
+        let groups = lib.artist_groups(&all);
+        let seen: Vec<(&str, char, usize)> =
+            groups.iter().map(|g| (g.name.as_str(), letter_name(g.letter), g.results.len())).collect();
+        assert_eq!(
+            seen,
+            [
+                // No artist tag, and what does not begin with a letter.
+                ("", '#', 1),
+                ("2Pac", '#', 1),
+                // Case and accents do not make two artists.
+                ("Beyoncé", 'B', 2),
+                ("Björk", 'B', 1),
+                ("Blue Boy", 'B', 1),
+                ("New Order", 'N', 1),
+            ]
+        );
+        // Every result is in one group, in the order of the results.
+        assert_eq!(groups.iter().map(|g| g.results.len()).sum::<usize>(), all.len());
+        assert!(groups.windows(2).all(|pair| pair[0].results.end == pair[1].results.start));
+
+        let some = lib.search("blue");
+        let names: Vec<String> = lib.artist_groups(&some).into_iter().map(|g| g.name).collect();
+        assert_eq!(names, ["Blue Boy", "New Order"]);
+        assert!(lib.artist_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn letters_have_names() {
+        let names: String = (0..LETTERS).map(letter_name).collect();
+        assert_eq!(names, "#ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!((letter_of("bjork"), letter_of("zz top"), letter_of("")), (2, 26, 0));
+        assert_eq!((letter_of("2pac"), letter_of("…and you will"), letter_of("лес")), (0, 0, 0));
     }
 
     #[test]
