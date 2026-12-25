@@ -22,8 +22,9 @@ recovery, keys, the app bundle, and a Linux build that passes its tests; its
 checks at the hardware, and on a Linux machine with sound, are open. That is
 every milestone built. On 24 December the whole app was gone through for
 faults; what was found is fixed (section 11, "The audit of 24 December"),
-and what that leaves to be checked by hand is listed there. The checklists
-are in section 11. Items marked **VERIFY** are assumptions about hardware
+and what that leaves to be checked by hand is listed there: the checks that
+need no hardware are confirmed, those with the M4, the KP3 and the sampler, a
+five-minute SYNC and the Linux build are open. The checklists are in section 11. Items marked **VERIFY** are assumptions about hardware
 that those checks settle before anything is built on them.
 
 ---
@@ -1402,23 +1403,29 @@ half-beat shift and ÷2 go by the tempo of the longest stretch in a track whose
 tempo changes; the command-line tool has its own small device layer next to
 the app's.
 
-To check by hand:
+To check by hand. The ones that need no hardware were confirmed on
+25 December, with the app as installed from the bundle:
 
-- [ ] Hold, with two tracks of different tempo: the button stays lit, the held
+- [x] Hold, with two tracks of different tempo: the button stays lit, the held
       deck follows the other's pitch control, and moving its own ends the hold.
 - [ ] SYNC, same pair: in step after five minutes, not only after one.
-- [ ] ⌘Q and the red button while a deck plays: the question comes, "Keep
+- [x] ⌘Q and the red button while a deck plays: the question comes, "Keep
       playing" keeps playing, "Quit" quits. With both decks stopped: quits at
-      once. Is anything missed from the menu bar's menu (it is gone)?
-- [ ] "Load…" on a deck, "Folder…", and a playlist's "Open…" and "Save a copy
+      once. (The menu bar's own menu is gone.)
+- [x] "Load…" on a deck, "Folder…", and a playlist's "Open…" and "Save a copy
       as…": the dialog comes up, the waveforms keep moving behind it, and what
       is chosen is taken.
-- [ ] A double-click in the playlist of a playing deck: turned away, with
+- [x] A double-click in the playlist of a playing deck: turned away, with
       "Playing: stop the deck…" on the deck, and the playlist's marker stays.
-- [ ] Two fingers on the trackpad over the settings window where it covers a
+- [x] Two fingers on the trackpad over the settings window where it covers a
       waveform: the deck does not move.
-- [ ] By ear, on a track with bright cymbals: after a click in the overview the
+- [x] By ear, on a track with bright cymbals: after a click in the overview the
       top end is as it was before.
+- [x] The grid's ◀ a few times on a track whose first beat is the ONE: the bar
+      numbers in the zoomed waveform stay on the same beats.
+- [x] A playlist's File → "Clear", then "Undo": the list is back.
+- [x] "Analyse all", then "Pause" in the top bar: the count stops falling, and
+      "Go on" lets it carry on.
 - [ ] `djane --device motu`, pull the M4's cable, plug it in again: the sound
       is back within a second or two.
 - [ ] With the KP3 and the sampler: unticking the clock's output while the
