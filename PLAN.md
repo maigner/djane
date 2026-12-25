@@ -766,27 +766,47 @@ trying the clock without hardware.
   analysed).
   Results update per keystroke; an index of 50 000 tracks is searched in memory
   in well under a frame.
-- The library is listed by artist, for a library too large to take in as one
-  list (this was made for one of 23,475 tracks by 1,023 artists, some 2,300
-  screens of rows). Each artist has a heading with the number of its tracks,
-  and under it the tracks by title, the album after it in grey. Case and
-  accents do not make two artists; tracks without an artist tag come first,
-  under "No artist tag".
-  - The list starts folded: the headings only, so that there is as little to
-    scroll through as can be (1,023 artists where there are 23,475 tracks).
-    A click on a heading lists its tracks under it, and folds the one that
-    was open: one at a time. The heading stays where it is in the window;
-    if its tracks do not all show from there, the list moves up just as far
-    as it takes, at most until the heading is at the top. A click on the
-    open heading folds it again.
+- The library is listed as artist, album, track, for a library too large to
+  take in as one list (this was made for one of 23,475 tracks, some 2,300
+  screens of rows). The folders say what is what, not the tags: every folder
+  in the music folder is an artist, every folder with music below that is an
+  album (`Album`, or `Album/CD1` for a folder in an album's folder), and the
+  tracks are in the order of their files. Grouping by the artist tag took a
+  compilation apart into as many artists as it has tracks, and an artist
+  apart at every guest ("feat."); 789 folders had become 1,023 artists.
+  - A heading has the number of tracks under it. An album's heading stands
+    in from the left under its artist's, on a quieter band, and its tracks
+    stand in as far as its name.
+  - Files in an artist's folder itself are listed under the artist before
+    the albums; files in the music folder itself come first of all, under
+    "In the music folder itself".
+  - A track's row has its title (from the tag; the file's name where there
+    is none). After it, in grey: whose it is, where the folder's name does
+    not say so (a folder of many artists), and the album, where the track is
+    not under an album's heading.
+  - Folders are sorted one by one, without regard to case and accents;
+    folders that differ in nothing else are still two.
+  - The list starts folded: the artists only, so that there is as little to
+    scroll through as can be (789 rows where there are 23,475 tracks). A
+    click on an artist lists the albums, folded; a click on an album lists
+    its tracks. Opening one folds the one that was open, an artist as an
+    album: one at a time. An artist with one album and nothing beside it is
+    opened album and all. The heading stays where it is in the window; if
+    what is under it does not all show from there, the list moves up just
+    as far as it takes, at most until the heading is at the top. A click on
+    an open heading folds it again.
   - The mark in front of "Library" lists all tracks under all headings, and
     folds them again. With all tracks listed, a click on a heading folds
     that one away and leaves the others.
   - The artist whose tracks are at the top of the list stays there as a
-    heading while they go by underneath, until the next heading pushes it out.
-  - What a search finds is listed in full, nothing folded. An artist of whom
-    it finds one track has it in one line, "Artist – Title", on a heading's
-    band: a search across many artists does not take two rows a track.
+    heading while they go by underneath, until the next heading pushes it
+    out. It names the album of the tracks below it, once that album's own
+    heading has gone by.
+  - What a search finds is listed in full, nothing folded, under the artists
+    without the albums' headings between. An artist of whom it finds one
+    track has it in one line, "Artist – Title" as the tags have it, on a
+    heading's band: a search across many artists does not take two rows a
+    track.
   - A strip of letters stands beside the list, `#` and A to Z. A click or a
     drag along it brings the first artist under a letter to the top; the
     letter the list is at is marked, letters without an artist are dim. Where
@@ -799,15 +819,15 @@ trying the clock without hardware.
 
   | Order | Headings | Under a heading | Strip |
   |---|---|---|---|
-  | Artist | the artists | by title | `#`, A to Z |
-  | Album | the albums, with whose they are | in the order of the files | `#`, A to Z |
-  | Folder | the folders below the music folder | in the order of the files | `#`, A to Z |
+  | Artist | the artists' folders, under them the albums' | in the order of the files | `#`, A to Z |
+  | Album | the albums by their tag, with whose they are | in the order of the files | `#`, A to Z |
   | Newest | the months, the latest first | the latest file first | the years |
   | Tempo | every ten beats per minute, the slowest first | the slowest first | the tens there are |
   | Key | 1A, 1B, 2A … round the wheel | the slowest first | 1 to 12 |
 
-  An album is the tracks with one album tag in one folder: a compilation is
-  one album ("Various artists"), two "Greatest Hits" in two folders are two.
+  In the order by album, an album is the tracks with one album tag in one
+  folder: a compilation is one album ("Various artists"), two "Greatest
+  Hits" in two folders are two.
   Newest goes by the date of the file, which is all the library knows about
   when a track came into it. In the orders by tempo and by key the tracks
   that have not been analysed come last, under a heading and a `?` of their
@@ -870,7 +890,7 @@ buffer_frames = 256            # 64, 128, 256, 512 or 1024
 headroom_db = 0.0
 cue_mix = 0.0
 crossfader_curve = "blend"     # or "cut"
-library_order = "artist"       # or "album", "folder", "newest", "tempo", "key"
+library_order = "artist"       # or "album", "newest", "tempo", "key"
 library_wide = false           # true: the library wide, the playlists stacked
 ```
 
@@ -961,8 +981,8 @@ where only the fonts differ.
 ├──────────── PLAYLIST A ───────┬───────────── LIBRARY ─────────┬──────── PLAYLIST B ───┤
 │ 1 Track …    126.0  8A  5:40  │ ▾ Library  search: ________   │ 1 Track … 128.0 11B   │
 │ 2 Track …    124.5  7A  4:12  │ ▾ Artist                12  # │ 2 Track … analysing…  │
-│                               │    Title  Album  125.0 8B   A │                       │
-│                               │    Title  Album             B │                       │
+│                               │   ▾ Album                9  A │                       │
+│                               │      Title    125.0 8B      B │                       │
 └───────────────────────────────┴───────────────────────────────┴───────────────────────┘
 ```
 

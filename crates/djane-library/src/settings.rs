@@ -99,8 +99,8 @@ pub struct Settings {
     pub cue_mix: f32,
     /// The crossfader's curve: "blend" or "cut".
     pub crossfader_curve: String,
-    /// What the library list is sorted by: "artist", "album", "folder",
-    /// "newest", "tempo" or "key".
+    /// What the library list is sorted by: "artist", "album", "newest",
+    /// "tempo" or "key".
     pub library_order: Order,
     /// Whether the library has most of the window's width, with the two
     /// playlists one above the other beside it.

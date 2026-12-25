@@ -11,5 +11,5 @@ pub mod search;
 pub mod settings;
 
 pub use meta::TrackMeta;
-pub use arrange::{Arrangement, Group, Order};
+pub use arrange::{Arrangement, Group, Order, Part};
 pub use search::{Library, Query};

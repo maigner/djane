@@ -1,6 +1,6 @@
 //! The orders the library can be listed in, and the headings each of them
-//! puts the tracks under: by artist, by album, by folder, the newest files
-//! first, by tempo and by key.
+//! puts the tracks under: by artist and album as the folders have them, by
+//! album, the newest files first, by tempo and by key.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -15,15 +15,20 @@ use crate::search::{Library, normalize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Order {
-    /// A heading per artist; under it the artist's tracks by title.
+    /// Artist, album, track, as the folders say: a heading for every
+    /// folder in the music folder (`Artist`), under it one for every
+    /// folder with music below that (`Album`, or `Album/CD1`), and under
+    /// that the tracks in the order of their files. The folders decide, not
+    /// the tags: a compilation stays in one piece, and an artist is not
+    /// taken apart by a guest on one track. (A settings file that asks for
+    /// the earlier order by folder gets this one.)
     #[default]
+    #[serde(alias = "folder")]
     Artist,
     /// A heading per album, the albums by name; under it the tracks in the
     /// order of their files, which is the album's where the file names
     /// begin with the track's number.
     Album,
-    /// A heading per folder below the music folder, the tracks by file.
-    Folder,
     /// The files that changed last come first, a heading per month. A
     /// file's date is all that is known about when it came into the
     /// library.
@@ -37,26 +42,41 @@ pub enum Order {
 }
 
 impl Order {
-    pub const ALL: [Order; 6] =
-        [Order::Artist, Order::Album, Order::Folder, Order::Newest, Order::Tempo, Order::Key];
+    pub const ALL: [Order; 5] = [Order::Artist, Order::Album, Order::Newest, Order::Tempo, Order::Key];
 }
 
 /// The tracks under one heading, among the results of a search. They
 /// follow one another in the [`Arrangement`]'s results.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
-    /// The heading: the artist, the album, the folder, "December 2026",
+    /// The heading: the artist's folder, the album, "December 2026",
     /// "120–129 BPM", "8A". Empty for the tracks that have nothing of the
-    /// kind: no artist tag, no measured tempo.
+    /// kind: files in the music folder itself, no measured tempo.
     pub name: String,
     /// What goes with the heading, to be shown more quietly: an album's
     /// artist. Mostly empty.
     pub detail: String,
     /// What makes two tracks belong under the same heading, to remember a
-    /// heading by ("Beyoncé" and "BEYONCE" are one artist).
+    /// heading by.
     pub key: String,
     /// Which of the [`Arrangement`]'s marks the heading is filed under.
     pub mark: usize,
+    /// Which of the results are under this heading.
+    pub results: Range<usize>,
+    /// The headings under this one, in the order by artist: the albums.
+    /// They follow one another to the end of `results`; what comes before
+    /// the first of them is directly under this heading (files in the
+    /// artist's folder itself). Empty in the other orders.
+    pub parts: Vec<Part>,
+}
+
+/// A heading under a heading: an album under its artist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The folder below the artist's: "Album", or "Album/CD1".
+    pub name: String,
+    /// To remember the heading by; no [`Group`] and no other part has it.
+    pub key: String,
     /// Which of the results are under this heading.
     pub results: Range<usize>,
 }
@@ -92,10 +112,13 @@ pub(crate) struct Filed {
     /// The folder the file is in, below the music folder: "Artist/Album";
     /// empty for a file in the music folder itself.
     folders: Vec<String>,
-    /// The track's place when the library is sorted by album, by folder,
-    /// and with the newest files first.
+    /// How far the first part of `folders` goes, in bytes: the artist's
+    /// folder. What follows it, after the separator, is the album's.
+    artist_ends: Vec<usize>,
+    /// The track's place when the library is sorted by artist and album as
+    /// the folders have them, by album, and with the newest files first.
+    by_artist: Vec<u32>,
     by_album: Vec<u32>,
-    by_folder: Vec<u32>,
     by_date: Vec<u32>,
 }
 
@@ -111,6 +134,21 @@ impl Filed {
             })
             .collect();
         let folder_keys: Vec<String> = folders.iter().map(|folder| normalize(folder)).collect();
+        let separator = std::path::MAIN_SEPARATOR;
+        let artist_ends: Vec<usize> =
+            folders.iter().map(|folder| folder.find(separator).unwrap_or(folder.len())).collect();
+        // Folder by folder, not the path as one text: "Foo Bar" must not
+        // come between "Foo" and "Foo/Album". Without regard to case and
+        // accents, but two folders that differ in nothing else stay two.
+        let by_artist = {
+            let key = |track: usize| {
+                let (folder, end) = (&folders[track], artist_ends[track]);
+                let (artist, album) = (&folder[..end], folder[end..].trim_start_matches(separator));
+                (normalize(artist), artist, normalize(album), folder, &tracks[track].path)
+            };
+            let keys: Vec<_> = (0..tracks.len()).map(key).collect();
+            places(tracks.len(), |a, b| keys[a].cmp(&keys[b]))
+        };
 
         // Albums of the same name in different folders are different
         // albums ("Greatest Hits"); one album in one folder is one album
@@ -118,11 +156,21 @@ impl Filed {
         let by_album = places(tracks.len(), |a, b| {
             (&albums[a], &folder_keys[a], &tracks[a].path).cmp(&(&albums[b], &folder_keys[b], &tracks[b].path))
         });
-        let by_folder = places(tracks.len(), |a, b| {
-            (&folder_keys[a], &tracks[a].path).cmp(&(&folder_keys[b], &tracks[b].path))
-        });
         let by_date = places(tracks.len(), |a, b| tracks[b].mtime_s.cmp(&tracks[a].mtime_s));
-        Filed { artists, albums, folders, by_album, by_folder, by_date }
+        Filed { artists, albums, folders, artist_ends, by_artist, by_album, by_date }
+    }
+
+    /// The artist's folder of a track: the first folder below the music
+    /// folder on the way to the file. Empty for a file in the music folder
+    /// itself.
+    fn artist_folder(&self, track: usize) -> &str {
+        &self.folders[track][..self.artist_ends[track]]
+    }
+
+    /// The album's folder of a track: what lies between the artist's
+    /// folder and the file. Empty for a file in the artist's folder itself.
+    fn album_folder(&self, track: usize) -> &str {
+        self.folders[track][self.artist_ends[track]..].trim_start_matches(std::path::MAIN_SEPARATOR)
     }
 
     fn same_album(&self, a: usize, b: usize) -> bool {
@@ -232,10 +280,8 @@ impl Library {
         // tempo, or its place on the wheel.
         let mut classes: Vec<Option<u32>> = Vec::new();
         match order {
-            // The library's own order.
-            Order::Artist => {}
+            Order::Artist => results.sort_unstable_by_key(|&track| filed.by_artist[track]),
             Order::Album => results.sort_unstable_by_key(|&track| filed.by_album[track]),
-            Order::Folder => results.sort_unstable_by_key(|&track| filed.by_folder[track]),
             Order::Newest => results.sort_unstable_by_key(|&track| filed.by_date[track]),
             Order::Tempo | Order::Key => {
                 let mut sorted: Vec<(u32, u64, usize)> = results
@@ -261,7 +307,7 @@ impl Library {
         }
 
         let mut marks: Vec<String> = match order {
-            Order::Artist | Order::Album | Order::Folder => {
+            Order::Artist | Order::Album => {
                 (0..LETTERS).map(|letter| letter_name(letter).to_string()).collect()
             }
             Order::Key => (1..=12).map(|number| number.to_string()).collect(),
@@ -282,9 +328,8 @@ impl Library {
             if let Some(before) = at.checked_sub(1) {
                 let (earlier, earlier_class) = (results[before], classes.get(before).copied().flatten());
                 let same = match order {
-                    Order::Artist => filed.artists[earlier] == filed.artists[track],
+                    Order::Artist => filed.artist_folder(earlier) == filed.artist_folder(track),
                     Order::Album => filed.same_album(earlier, track),
-                    Order::Folder => filed.folders[earlier] == filed.folders[track],
                     Order::Newest => {
                         year_and_month(self.tracks[earlier].mtime_s) == year_and_month(self.tracks[track].mtime_s)
                     }
@@ -292,6 +337,17 @@ impl Library {
                 };
                 if same && let Some(group) = groups.last_mut() {
                     group.results.end = at + 1;
+                    // Under the artist: the albums, a folder each.
+                    if order == Order::Artist && !filed.album_folder(track).is_empty() {
+                        match group.parts.last_mut() {
+                            Some(part) if part.key == filed.folders[track] => part.results.end = at + 1,
+                            _ => group.parts.push(Part {
+                                name: filed.album_folder(track).to_string(),
+                                key: filed.folders[track].clone(),
+                                results: at..at + 1,
+                            }),
+                        }
+                    }
                     continue;
                 }
             }
@@ -301,13 +357,15 @@ impl Library {
             // The heading, what to remember it by, and the mark's label
             // (for names: the letter's place, which is its mark's too).
             let (name, key, label) = match order {
-                Order::Artist => (meta.artist.clone(), filed.artists[track].clone(), String::new()),
+                Order::Artist => {
+                    let folder = filed.artist_folder(track).to_string();
+                    (folder.clone(), folder, String::new())
+                }
                 Order::Album if filed.albums[track].is_empty() => Default::default(),
                 Order::Album => {
                     let key = format!("{}\u{1f}{}", filed.albums[track], filed.folders[track]);
                     (meta.album.clone(), key, String::new())
                 }
-                Order::Folder => (filed.folders[track].clone(), filed.folders[track].clone(), String::new()),
                 Order::Newest => match year_and_month(meta.mtime_s) {
                     Some((year, month)) => (
                         format!("{} {year}", MONTHS[month - 1]),
@@ -332,12 +390,20 @@ impl Library {
                 },
             };
             let mark = match order {
-                Order::Artist => letter_of(&filed.artists[track]),
+                Order::Artist => letter_of(&normalize(filed.artist_folder(track))),
                 Order::Album => letter_of(&filed.albums[track]),
-                Order::Folder => letter_of(&normalize(&filed.folders[track])),
                 Order::Newest | Order::Tempo | Order::Key => mark(label),
             };
-            groups.push(Group { name, detail: String::new(), key, mark, results: at..at + 1 });
+            // The first track under an artist may be in an album already.
+            let mut parts = Vec::new();
+            if order == Order::Artist && !filed.album_folder(track).is_empty() {
+                parts.push(Part {
+                    name: filed.album_folder(track).to_string(),
+                    key: filed.folders[track].clone(),
+                    results: at..at + 1,
+                });
+            }
+            groups.push(Group { name, detail: String::new(), key, mark, results: at..at + 1, parts });
         }
 
         // An album's heading says whose it is.
@@ -397,15 +463,24 @@ mod tests {
     }
 
     /// The arrangement as it would be listed: headings with their mark and
-    /// the number of their tracks, the tracks set in under them.
+    /// the number of their tracks, the tracks set in under them; in the
+    /// order by artist the albums in square brackets, set in as well.
     fn listed(lib: &Library, arrangement: &Arrangement) -> Vec<String> {
         let mut lines = Vec::new();
+        let name = |index: &usize| lib.get(*index).unwrap().display_name();
         for group in &arrangement.groups {
             let detail = if group.detail.is_empty() { String::new() } else { format!(" / {}", group.detail) };
             let mark = &arrangement.marks[group.mark];
             lines.push(format!("{mark}: {}{detail} ({})", group.name, group.results.len()));
-            for &index in &arrangement.results[group.results.clone()] {
-                lines.push(format!("  {}", lib.get(index).unwrap().display_name()));
+            let directly = group.parts.first().map_or(group.results.end, |part| part.results.start);
+            for index in &arrangement.results[group.results.start..directly] {
+                lines.push(format!("  {}", name(index)));
+            }
+            for part in &group.parts {
+                lines.push(format!("  [{}] ({})", part.name, part.results.len()));
+                for index in &arrangement.results[part.results.clone()] {
+                    lines.push(format!("    {}", name(index)));
+                }
             }
         }
         lines
@@ -416,37 +491,100 @@ mod tests {
     }
 
     #[test]
-    fn by_artist_case_and_accents_do_not_make_two() {
+    fn by_artist_and_album_as_the_folders_have_them() {
         let lib = library();
         assert_eq!(
             all(&lib, Order::Artist),
             [
-                // No artist tag, and what does not begin with a letter.
+                // In the music folder itself.
                 "#:  (1)",
                 "  Daft Punk - Around the World",
-                "#: 2Pac (1)",
-                "  2Pac – Changes",
-                "B: Beyoncé (2)",
-                "  Beyoncé – Déjà Vu",
-                "  BEYONCE – Halo",
                 "B: Björk (1)",
-                "  Björk – Hyperballad",
-                "B: Blue Boy (1)",
+                "  [Greatest Hits] (1)",
+                "    Björk – Hyperballad",
+                // A folder of many artists stays in one piece, and its
+                // tracks in the order of their files.
+                "B: Bravo Hits (2)",
                 "  Blue Boy – Remember Me",
+                "  2Pac – Changes",
                 "N: New Order (2)",
-                "  New Order – Blue Monday",
-                "  New Order – Ceremony",
+                "  [Substance] (2)",
+                "    New Order – Blue Monday",
+                "    New Order – Ceremony",
+                // Files in the folder itself come before its folders.
+                "P: pop (2)",
+                "  Beyoncé – Déjà Vu",
+                "  [hits] (1)",
+                "    BEYONCE – Halo",
             ]
         );
-        let found = lib.arrange(lib.search("blue"), Order::Artist, &nothing_measured);
-        let names: Vec<&str> = found.groups.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(names, ["Blue Boy", "New Order"]);
-        assert_eq!(found.marks.concat(), "#ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        // Every result is under one heading, in the order of the results.
         let everything = lib.arrange(lib.search(""), Order::Artist, &nothing_measured);
-        assert_eq!(everything.results, lib.search(""));
+        assert_eq!(everything.marks.concat(), "#ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        // Every result is under one heading, the headings follow one
+        // another, and so do the albums, to the end of their artist.
+        assert_eq!(everything.results.len(), lib.len());
         assert!(everything.groups.windows(2).all(|pair| pair[0].results.end == pair[1].results.start));
+        for group in &everything.groups {
+            assert!(group.parts.windows(2).all(|pair| pair[0].results.end == pair[1].results.start));
+            assert!(group.parts.last().is_none_or(|last| last.results.end == group.results.end));
+        }
+        // No two headings are remembered by the same key.
+        let keys: Vec<&str> = everything
+            .groups
+            .iter()
+            .flat_map(|g| std::iter::once(g.key.as_str()).chain(g.parts.iter().map(|p| p.key.as_str())))
+            .collect();
+        let different: std::collections::HashSet<&str> = keys.iter().copied().collect();
+        assert_eq!(different.len(), keys.len());
+
+        // What a search finds, under the same headings.
+        let found = lib.arrange(lib.search("blue"), Order::Artist, &nothing_measured);
+        assert_eq!(
+            listed(&lib, &found),
+            ["B: Bravo Hits (1)", "  Blue Boy – Remember Me", "N: New Order (1)", "  [Substance] (1)", "    New Order – Blue Monday"]
+        );
         assert_eq!(lib.arrange(Vec::new(), Order::Artist, &nothing_measured).groups, []);
+    }
+
+    #[test]
+    fn folders_are_sorted_one_by_one_and_stay_apart() {
+        let file = |path: &str| track("", "", "", path, 0);
+        let lib = Library::new(
+            "/music".into(),
+            vec![
+                file("/music/Foo Bar/Album/1.mp3"),
+                file("/music/foo/Album/2.mp3"),
+                file("/music/Foo/Album/CD2/1.mp3"),
+                file("/music/Foo/Album/1.mp3"),
+                file("/music/Foo/loose.mp3"),
+                file("/music/Föö/Älbum/3.mp3"),
+            ],
+        );
+        assert_eq!(
+            all(&lib, Order::Artist),
+            [
+                // "Foo Bar" does not come between Foo's own file and Foo's
+                // albums, as it would if the paths were sorted as text.
+                "F: Foo (3)",
+                "  loose",
+                "  [Album] (1)",
+                "    1",
+                // A folder in an album's folder is an album of its own.
+                "  [Album/CD2] (1)",
+                "    1",
+                // Folders that differ by case or accents only sort
+                // together, and are still different folders.
+                "F: Föö (1)",
+                "  [Älbum] (1)",
+                "    3",
+                "F: foo (1)",
+                "  [Album] (1)",
+                "    2",
+                "F: Foo Bar (1)",
+                "  [Album] (1)",
+                "    1",
+            ]
+        );
     }
 
     #[test]
@@ -476,31 +614,6 @@ mod tests {
         let lists = lib.arrange(lib.search(""), Order::Album, &nothing_measured);
         let keys: std::collections::HashSet<&str> = lists.groups.iter().map(|g| g.key.as_str()).collect();
         assert_eq!(keys.len(), lists.groups.len(), "every heading can be told from the others");
-    }
-
-    #[test]
-    fn by_folder() {
-        let lib = library();
-        assert_eq!(
-            all(&lib, Order::Folder),
-            [
-                // In the music folder itself.
-                "#:  (1)",
-                "  Daft Punk - Around the World",
-                "B: Björk/Greatest Hits (1)",
-                "  Björk – Hyperballad",
-                "B: Bravo Hits (2)",
-                "  Blue Boy – Remember Me",
-                "  2Pac – Changes",
-                "N: New Order/Substance (2)",
-                "  New Order – Blue Monday",
-                "  New Order – Ceremony",
-                "P: pop (1)",
-                "  Beyoncé – Déjà Vu",
-                "P: pop/hits (1)",
-                "  BEYONCE – Halo",
-            ]
-        );
     }
 
     #[test]
@@ -637,10 +750,12 @@ mod tests {
         struct File {
             order: Order,
         }
-        for (order, name) in Order::ALL.into_iter().zip(["artist", "album", "folder", "newest", "tempo", "key"]) {
+        for (order, name) in Order::ALL.into_iter().zip(["artist", "album", "newest", "tempo", "key"]) {
             let text = toml::to_string(&File { order }).unwrap();
             assert_eq!(text.trim(), format!("order = \"{name}\""));
             assert_eq!(toml::from_str::<File>(&text).unwrap().order, order);
         }
+        // The order by folder there once was is the order by artist now.
+        assert_eq!(toml::from_str::<File>("order = \"folder\"").unwrap().order, Order::Artist);
     }
 }
