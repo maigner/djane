@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 
+use crate::arrange::Order;
 use crate::scan::write_atomically;
 
 /// The folders djane writes to.
@@ -98,6 +99,12 @@ pub struct Settings {
     pub cue_mix: f32,
     /// The crossfader's curve: "blend" or "cut".
     pub crossfader_curve: String,
+    /// What the library list is sorted by: "artist", "album", "folder",
+    /// "newest", "tempo" or "key".
+    pub library_order: Order,
+    /// Whether the library has most of the window's width, with the two
+    /// playlists one above the other beside it.
+    pub library_wide: bool,
 }
 
 /// The buffer sizes offered, in frames.
@@ -115,6 +122,8 @@ impl Default for Settings {
             headroom_db: 0.0,
             cue_mix: 0.0,
             crossfader_curve: "blend".into(),
+            library_order: Order::default(),
+            library_wide: false,
         }
     }
 }
@@ -170,6 +179,8 @@ impl Settings {
         take(t, "headroom_db", &mut settings.headroom_db, p);
         take(t, "cue_mix", &mut settings.cue_mix, p);
         take(t, "crossfader_curve", &mut settings.crossfader_curve, p);
+        take(t, "library_order", &mut settings.library_order, p);
+        take(t, "library_wide", &mut settings.library_wide, p);
         Ok((settings, problems))
     }
 

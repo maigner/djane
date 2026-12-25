@@ -617,7 +617,7 @@ As built in milestone 4.
   major or minor, or one step either way on the wheel.
 - Tempo and key are known for tracks that have been analysed: those that have
   been in a playlist or on a deck, or all of them after **Analyse all** in the
-  library header (about a second per track, in the background; it writes a
+  library's More menu (about a second per track, in the background; it writes a
   hidden sidecar next to every track).
 - Search filters: `bpm:120-128` (or `bpm:126` for within half a BPM) and
   `key:8A` (or several, `key:8A,9A,8B`). Tracks that have not been analysed
@@ -786,6 +786,39 @@ trying the clock without hardware.
     and the others are dots.
   - The number of tracks is written with its thousands apart: "23,475", or
     "312 of 23,475" while a search leaves some out.
+- **Sort** says what the list is sorted by, and so what its headings and the
+  marks of the strip are. The order is remembered (`library_order`).
+
+  | Order | Headings | Under a heading | Strip |
+  |---|---|---|---|
+  | Artist | the artists | by title | `#`, A to Z |
+  | Album | the albums, with whose they are | in the order of the files | `#`, A to Z |
+  | Folder | the folders below the music folder | in the order of the files | `#`, A to Z |
+  | Newest | the months, the latest first | the latest file first | the years |
+  | Tempo | every ten beats per minute, the slowest first | the slowest first | the tens there are |
+  | Key | 1A, 1B, 2A … round the wheel | the slowest first | 1 to 12 |
+
+  An album is the tracks with one album tag in one folder: a compilation is
+  one album ("Various artists"), two "Greatest Hits" in two folders are two.
+  Newest goes by the date of the file, which is all the library knows about
+  when a track came into it. In the orders by tempo and by key the tracks
+  that have not been analysed come last, under a heading and a `?` of their
+  own. Headings fold in every order; a change of order unfolds the list.
+- **Fits** keeps only the tracks that go with the deck that is playing (the
+  one the crossfader favours if both are): a tempo that can be met within the
+  pitch range, as it is or at half or double time, and a key that mixes, which
+  is what is marked green otherwise (section 8). Tracks that have not been
+  analysed are left out; if the key of what is playing is not known, the
+  tempo alone decides. The list follows the deck: the pitch fader, another
+  track. While no deck plays, nothing is left out. What is left is listed as
+  after a search, and a search can narrow it further.
+- **Wide** gives the library most of the window's width: the two playlists
+  stand one above the other at the left, as wide as they are otherwise, and
+  the library has the rest, so that titles and albums can be read in full.
+  It is remembered (`library_wide`).
+- What is seldom needed is in the library's **More** menu: the music folder,
+  Rescan, Analyse all. (They were buttons in the panel's first line, which
+  has no room for them beside Fits, Sort and Wide.)
 - Tempo, key and length stand in columns of their own, in the library and in
   the playlists, each set against its column's right-hand edge, so that they
   can be read down the list. A row that has nothing for the columns at their
@@ -829,11 +862,14 @@ buffer_frames = 256            # 64, 128, 256, 512 or 1024
 headroom_db = 0.0
 cue_mix = 0.0
 crossfader_curve = "blend"     # or "cut"
+library_order = "artist"       # or "album", "folder", "newest", "tempo", "key"
+library_wide = false           # true: the library wide, the playlists stacked
 ```
 
 - Remembered from one run to the next without asking: the output device
   chosen in the top bar, the routing chosen in the settings window, the
-  headroom, the cue/master mix and the crossfader's curve. (Not the crossfader's position, the levels, EQs or pitch:
+  headroom, the cue/master mix, the crossfader's curve, what the library is
+  sorted by and whether it is wide. (Not the crossfader's position, the levels, EQs or pitch:
   those start neutral.) They are saved a second after a change, and on closing.
 - The settings window ("Settings…" in the top bar) has the rest: the music
   folder, whether decks start with KEY on, the key-lock quality (from the next

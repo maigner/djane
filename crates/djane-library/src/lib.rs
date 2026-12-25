@@ -3,6 +3,7 @@
 //!
 //! Nothing here touches audio devices or the UI.
 
+pub mod arrange;
 pub mod meta;
 pub mod playlist;
 pub mod scan;
@@ -10,4 +11,5 @@ pub mod search;
 pub mod settings;
 
 pub use meta::TrackMeta;
-pub use search::{ArtistGroup, LETTERS, Library, Query, letter_name};
+pub use arrange::{Arrangement, Group, Order};
+pub use search::{Library, Query};

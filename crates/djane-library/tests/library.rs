@@ -136,6 +136,8 @@ fn settings_round_trip() {
         headroom_db: -4.5,
         cue_mix: 0.25,
         crossfader_curve: "cut".into(),
+        library_order: djane_library::Order::Newest,
+        library_wide: true,
     };
     settings.save(&file).unwrap();
     assert_eq!(Settings::load(&file).unwrap(), settings);
