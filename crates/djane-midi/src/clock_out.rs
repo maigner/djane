@@ -13,6 +13,8 @@ use midir::{MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{Clock, MasterChoice, Message, Transport};
+use crate::input::LISTENING_PORT;
+use crate::port::port_name;
 
 const CLIENT_NAME: &str = "djane clock";
 /// The clock looks at the decks at least this often, also between ticks.
@@ -292,8 +294,15 @@ impl ClockOut {
         let Some(lister) = &self.lister else {
             return false;
         };
-        let present: Vec<String> =
-            lister.ports().iter().filter_map(|p| lister.port_name(p).ok()).collect();
+        let present: Vec<String> = lister
+            .ports()
+            .iter()
+            .filter_map(|p| lister.port_name(p).ok())
+            .map(|name| port_name(&name))
+            // On Linux the ports the app listens with are listed as
+            // outputs: nothing to send a clock to.
+            .filter(|name| name != LISTENING_PORT)
+            .collect();
         let mut changed = present != self.available;
         self.available = present;
         self.error = self.no_thread.then(|| NO_THREAD.to_string());
@@ -372,7 +381,7 @@ fn connect(name: &str) -> Result<MidiOutputConnection, String> {
     let port = output
         .ports()
         .into_iter()
-        .find(|p| output.port_name(p).ok().as_deref() == Some(name))
+        .find(|p| output.port_name(p).is_ok_and(|n| port_name(&n) == name))
         .ok_or("the port has gone")?;
     output.connect(&port, "djane-clock").map_err(|e| e.to_string())
 }

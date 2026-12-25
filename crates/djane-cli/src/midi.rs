@@ -5,18 +5,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use djane_midi::port_name;
 use midir::{Ignore, MidiInput, MidiOutput};
 
 const CLIENT_NAME: &str = "djane";
 
 pub fn input_port_names() -> Result<Vec<String>> {
     let midi = MidiInput::new(CLIENT_NAME).context("cannot open the MIDI system")?;
-    Ok(midi.ports().iter().filter_map(|p| midi.port_name(p).ok()).collect())
+    Ok(midi.ports().iter().filter_map(|p| midi.port_name(p).ok()).map(|name| port_name(&name)).collect())
 }
 
 pub fn output_port_names() -> Result<Vec<String>> {
     let midi = MidiOutput::new(CLIENT_NAME).context("cannot open the MIDI system")?;
-    Ok(midi.ports().iter().filter_map(|p| midi.port_name(p).ok()).collect())
+    Ok(midi.ports().iter().filter_map(|p| midi.port_name(p).ok()).map(|name| port_name(&name)).collect())
 }
 
 #[derive(Default)]
@@ -55,7 +56,7 @@ pub fn monitor(filter: Option<&str>, secs: Option<f64>, show_realtime: bool) -> 
         let port = midi
             .ports()
             .into_iter()
-            .find(|p| midi.port_name(p).ok().as_ref() == Some(name))
+            .find(|p| midi.port_name(p).is_ok_and(|n| port_name(&n) == *name))
             .with_context(|| format!("MIDI port \"{name}\" disappeared"))?;
 
         let label = name.clone();

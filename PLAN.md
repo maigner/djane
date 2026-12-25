@@ -328,6 +328,12 @@ strip to the crossfader.) The controller's page names the ports; a lamp next to
 the "MIDI…" button, and on the page, lights when anything arrives. Messages
 that are not controllers or notes (clock, active sensing) are ignored.
 
+A port goes by its own name, on both systems. Linux gives "M4:M4 MIDI 1 36:0"
+(the client, the port, their numbers); djane keeps "M4 MIDI 1", as the numbers
+depend on what was plugged in first and a clock output chosen by them would not
+be found again another day (`port.rs`). The ports the app listens with show up
+among the outputs there; the clock does not offer them.
+
 **Mapping.** The KP3's factory settings send pad X as CC 12, pad Y as CC 13 and
 touch on/off as CC 92 (**VERIFY** with `midi-monitor`, milestone 0); these are
 the mapping the app starts with. The controller's page of the MIDI window
@@ -560,8 +566,8 @@ dot hides it in Finder and in Linux file managers:
   later analysis feature does not force a full re-analysis of the library.
 - If the music folder is read-only, sidecars go to the app's cache folder, under
   a name made from the track's path. Where a track has one in both places, the
-  one written last counts, and the next one written beside the track removes
-  the other.
+  one written last counts (the one in the cache folder if both carry the same
+  time), and the next one written beside the track removes the other.
 - A sidecar written by a later version of djane (a higher `version`) is left as
   it is: this version cannot read it, so it measures the track afresh each time
   it is loaded and writes nothing. Sections this version does not know are
@@ -1330,6 +1336,18 @@ Built and checked on this Mac:
       (picture). Two faults found this way are fixed: sidecar numbers changing
       in their last digit when read back, and two tests that assumed more than
       a container gives.
+- [x] Linux with sound and MIDI (Zorin OS 18, Rust 1.93.0, the M4 plugged in;
+      25 December): the workspace builds, 301 tests pass, among them for the
+      first time on Linux the five that go through the system's MIDI, clippy
+      is clean. `djane-cli devices` lists the M4 with four outputs and its MIDI
+      port; the app starts on the silent device. Two faults found this way are
+      fixed: of a track's two sidecars the older one was read when both were
+      written within a few milliseconds (files get the same time there), and
+      MIDI ports went by names with the system's numbers in them (section 5),
+      with the app's own listening ports offered as outputs for the clock.
+      Where only the libclang library is installed and not `libclang-dev`, the
+      build stops at `stddef.h`; it passes with
+      `BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/lib/gcc/x86_64-linux-gnu/13/include"`.
 - [x] The MIDI clock on a busy machine (found while the Linux build kept this
       Mac busy): the ticks fell some 5 ms behind the beat and jumped back in
       steps of 10 ms. Fixed (section 9), with a test of the arithmetic, and

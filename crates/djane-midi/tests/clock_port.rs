@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use djane_engine::{BeatGrid, Command, Controller, DeckId, Engine, GridSegment, Track, now_ns};
-use djane_midi::{ClockOut, MasterChoice, Transport};
+use djane_midi::{ClockOut, MasterChoice, Transport, port_name};
 use midir::os::unix::VirtualInput;
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput};
 
@@ -138,7 +138,7 @@ fn usual_delivery_s(name: &str, received: &Received) -> f64 {
     let port = output
         .ports()
         .into_iter()
-        .find(|p| output.port_name(p).ok().as_deref() == Some(name))
+        .find(|p| output.port_name(p).is_ok_and(|n| port_name(&n) == name))
         .expect("the pretend sampler's port");
     let mut connection = output.connect(&port, "stopwatch").unwrap();
     let mut sent = Vec::new();

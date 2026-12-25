@@ -12,11 +12,15 @@ use midir::{Ignore, MidiInput, MidiInputConnection};
 use crate::map::Mapping;
 use crate::message::parse;
 use crate::pad::PadSetup;
+use crate::port::port_name;
 use crate::router::{Event, Router, Setup};
 
 const CLIENT_NAME: &str = "djane";
-/// Ports of our own (the clock output, later) are not listened to.
+/// Ports of our own (the clock's output) are not listened to.
 const OWN_PORT_PREFIX: &str = "djane";
+/// The port each input is listened to with. On Linux the system lists it
+/// among the outputs; the clock leaves it out of what it offers.
+pub(crate) const LISTENING_PORT: &str = "djane-in";
 /// How often a let-go the engine has not taken is offered to it again.
 const RETRY_EVERY: Duration = Duration::from_millis(20);
 
@@ -180,6 +184,7 @@ impl MidiIn {
             .ports()
             .iter()
             .filter_map(|p| lister.port_name(p).ok())
+            .map(|name| port_name(&name))
             .filter(|name| !name.starts_with(OWN_PORT_PREFIX))
             .collect();
 
@@ -221,13 +226,13 @@ impl MidiIn {
         let port = input
             .ports()
             .into_iter()
-            .find(|p| input.port_name(p).ok().as_deref() == Some(name))
+            .find(|p| input.port_name(p).is_ok_and(|n| port_name(&n) == name))
             .ok_or("the port has gone")?;
         let raw = self.raw.clone();
         input
             .connect(
                 &port,
-                "djane-in",
+                LISTENING_PORT,
                 move |stamp_us, bytes, _| {
                     let len = bytes.len().min(3);
                     let mut message = Raw { port: number, stamp_us, bytes: [0; 3], len };

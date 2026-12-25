@@ -137,7 +137,7 @@ pub fn run(args: ClockTestArgs) -> Result<()> {
         let port = input
             .ports()
             .into_iter()
-            .find(|p| input.port_name(p).ok().as_ref() == Some(&in_name))
+            .find(|p| input.port_name(p).is_ok_and(|n| djane_midi::port_name(&n) == in_name))
             .with_context(|| format!("MIDI input \"{in_name}\" disappeared"))?;
         let connection = input
             .connect(&port, "djane-clock-test", note_ticks(&arrivals), ())

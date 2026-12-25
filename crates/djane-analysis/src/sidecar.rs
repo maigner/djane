@@ -307,9 +307,12 @@ impl Store {
     pub fn read(&self, track: &Path) -> Option<Sidecar> {
         // A track can have a sidecar in both places: one written next to
         // it while its folder could be written to, and a later one in the
-        // fallback folder. The one written last counts; of two written at
-        // the same moment, the one next to the track.
-        let candidates = [self.in_fallback(track), Some(Store::beside(track))];
+        // fallback folder. The one written last counts. Of two with the
+        // same time, that is the one in the fallback folder: writing next
+        // to the track removes it, so it is there only if written after.
+        // (The same time is common on Linux, where two files written
+        // within a few milliseconds get the same one.)
+        let candidates = [Some(Store::beside(track)), self.in_fallback(track)];
         let (_, mut sidecar) = candidates
             .into_iter()
             .flatten()
